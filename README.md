@@ -487,4 +487,8 @@ This project is licensed under the [GPLv3 License](LICENSE).
 
 * *[Universal Ruvomain ADB App Manager [URAAM]](https://github.com/Ruraam/Uraam)* [![Stars](https://img.shields.io/github/stars/Ruraam/Uraam?style=flat-square&logo=github&color=yellow)](https://github.com/Ruraam/Uraam/stargazers) — *An all-in-one shell toolkit for`Android debloating`. Uninstall/disable your apps, backup your debloat apps JSON file & revert/restore, installapk. Works with `Termux WirelessADB, Shizuku, Root`, `Linux Debian, Arch, Fedora,macOS & WSL`. Compatible with Canta/UAD JSON lists.*
 
+* [Omnish](https://github.com/Ruraam/Omnish) — Lightweight terminal file manager and system console.
 
+* [BubbleWM](https://github.com/Ruraam/BubbleWM) — Native, lightweight Wayland compositor written in Rust.
+
+* [BubbleTerm](https://github.com/Ruraam/BubbleTerm) — Native Wayland terminal emulator written in Rust.
