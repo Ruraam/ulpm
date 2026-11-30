@@ -493,4 +493,4 @@ This project is licensed under the [GPLv3 License](LICENSE).
 
 * [BubbleTerm](https://github.com/Ruraam/BubbleTerm) — Native Wayland terminal emulator written in Rust.
 
-**Project showcase:** [Ruraam Technologies](https://ruraam.github.io/) — discover the other projects in the ecosystem.
+**Project showcase:** [Ruraam Technologies](https://ruraam.github.io/?v=2) — discover the other projects in the ecosystem.
