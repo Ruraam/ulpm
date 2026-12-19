@@ -41,6 +41,8 @@ source "$ULPM_LIB_DIR/manage.sh"
 source "$ULPM_LIB_DIR/deps.sh"
 # shellcheck source=lib/transaction.sh
 source "$ULPM_LIB_DIR/transaction.sh"
+# shellcheck source=lib/stream.sh
+source "$ULPM_LIB_DIR/stream.sh"
 
 # shellcheck source=lib/pack.sh
 source "$ULPM_LIB_DIR/pack.sh"
@@ -98,6 +100,123 @@ assert_false "refuse unsandboxed execution by default" \
     env ULPM_UNSAFE_NO_SANDBOX=0 bash -c "source '$ULPM_LIB_DIR/utils.sh'; source '$ULPM_LIB_DIR/sandbox.sh'; _ulpm_refuse_unsandboxed test >/dev/null 2>&1"
 assert_true "allow explicit unsafe override" \
     env ULPM_UNSAFE_NO_SANDBOX=1 bash -c "source '$ULPM_LIB_DIR/utils.sh'; source '$ULPM_LIB_DIR/sandbox.sh'; _ulpm_refuse_unsandboxed test >/dev/null 2>&1"
+
+# GitHub token boundary
+assert_true "allow token for HTTPS github.com" _stream_github_auth_allowed 'https://github.com/o/r/releases/download/x.lpk'
+assert_true "allow token for HTTPS githubusercontent" _stream_github_auth_allowed 'https://objects.githubusercontent.com/blob'
+assert_false "refuse token for third-party host" _stream_github_auth_allowed 'https://evil.example/x.lpk'
+assert_false "refuse token over plain HTTP" _stream_github_auth_allowed 'http://github.com/o/r/x.lpk'
+assert_false "refuse token for lookalike host" _stream_github_auth_allowed 'https://github.com.evil.example/x.lpk'
+assert_false "refuse token with userinfo trick" _stream_github_auth_allowed 'https://github.com@evil.example/x.lpk'
+assert_false "refuse token on non-standard port" _stream_github_auth_allowed 'https://github.com:8443/x.lpk'
+assert_eq "no auth header for third-party URL" "" "$(_stream_auth_header 'https://evil.example/x.lpk' tok 2>/dev/null || true)"
+assert_eq "auth header for GitHub HTTPS URL" "Authorization: Bearer tok" \
+    "$(_stream_auth_header 'https://github.com/o/r/x.lpk' tok)"
+
+RELEASE_JSON='{"assets":[{"name":"demo_arm64.lpk","browser_download_url":"https://github.com/o/r/demo_arm64.lpk"}]}'
+assert_eq "select matching architecture asset" "https://github.com/o/r/demo_arm64.lpk" \
+    "$(_stream_select_release_asset "$RELEASE_JSON" '(^|[._+ -])(arm64|aarch64)([._+ -]|$)' '(^|[._+ -])(all|any)([._+ -]|$)')"
+assert_eq "no fallback to wrong-architecture asset" "" \
+    "$(_stream_select_release_asset "$RELEASE_JSON" '(^|[._+ -])(amd64|x86_64)([._+ -]|$)' '(^|[._+ -])(all|any)([._+ -]|$)' 2>/dev/null || true)"
+RELEASE_UNIVERSAL='{"assets":[{"name":"demo_all.lpk","browser_download_url":"https://github.com/o/r/demo_all.lpk"}]}'
+assert_eq "universal asset is accepted" "https://github.com/o/r/demo_all.lpk" \
+    "$(_stream_select_release_asset "$RELEASE_UNIVERSAL" '(^|[._+ -])(amd64|x86_64)([._+ -]|$)' '(^|[._+ -])(all|any)([._+ -]|$)')"
+
+_redirect_fetch_test() (
+    local log="$TEST_TMP/curl-redirect.log" out="$TEST_TMP/curl-redirect.out"
+    : > "$log"
+    curl() {
+        local url="" out_file="" headers="" had_auth=0
+        while (( $# )); do
+            case "$1" in
+                -o) out_file="$2"; shift 2 ;;
+                -D) headers="$2"; shift 2 ;;
+                -K) had_auth=1; shift 2 ;;
+                -w) shift 2 ;;
+                --connect-timeout|--retry) shift 2 ;;
+                http://*|https://*) url="$1"; shift ;;
+                *) shift ;;
+            esac
+        done
+        printf '%s auth=%s\n' "$url" "$had_auth" >> "$log"
+        case "$url" in
+            https://github.com/start)
+                printf 'HTTP/1.1 302 Found\r\nLocation: https://evil.example/next\r\n\r\n' > "$headers"
+                printf '302'
+                ;;
+            https://evil.example/next)
+                printf 'HTTP/1.1 200 OK\r\n\r\n' > "$headers"
+                : > "$out_file"
+                printf '200'
+                ;;
+            *) return 1 ;;
+        esac
+    }
+    _stream_auth_header() {
+        [[ "$1" == "https://github.com/start" ]] && printf 'Authorization: Bearer tok\n'
+    }
+    _stream_curl_fetch https://github.com/start "$out" tok
+)
+assert_true "redirect fetch completes" _redirect_fetch_test
+assert_eq "auth header is dropped after cross-host redirect" \
+    "https://github.com/start auth=1
+https://evil.example/next auth=0" \
+    "$(cat "$TEST_TMP/curl-redirect.log")"
+
+# ulrm must keep GitHub authentication ephemeral
+ULRM_REPO="$TEST_TMP/ulrm-repo"
+ULRM_FAKE="$TEST_TMP/ulrm-fakebin"
+ULRM_GIT_LOG="$TEST_TMP/ulrm-git.log"
+mkdir -p "$ULRM_REPO/packages" "$ULRM_REPO/github-pages/.git" "$ULRM_FAKE"
+printf '{}\n' > "$ULRM_REPO/packages/index.json"
+: > "$ULRM_REPO/packages/release_key.pub"
+printf '[remote "origin"]\n\turl = https://x-access-token:supersecret@github.com/owner/repo.git\n' \
+    > "$ULRM_REPO/github-pages/.git/config"
+cat > "$ULRM_FAKE/git" <<'EOF'
+#!/bin/sh
+dir=""
+if [ "$1" = "-C" ]; then dir="$2"; shift 2; fi
+{
+    printf 'git'
+    for a in "$@"; do printf ' %s' "$a"; done
+    printf '\nAUTH_ENV=%s\n' "${GIT_CONFIG_KEY_0:+set}"
+} >> "${ULRM_GIT_LOG:?}"
+if [ "$1" = "remote" ] && [ "$2" = "set-url" ]; then
+    sed -i "s|url = .*|url = $4|" "$dir/.git/config"
+fi
+if [ "$1" = "diff" ] && [ "$2" = "--cached" ] && [ "$3" = "--quiet" ]; then
+    exit 1
+fi
+exit 0
+EOF
+cat > "$ULRM_FAKE/rsync" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod 755 "$ULRM_FAKE/git" "$ULRM_FAKE/rsync"
+ULRM_OK=0
+(
+    export REPO_DIR="$ULRM_REPO"
+    export PACKAGES_DIR="$ULRM_REPO/packages"
+    export KEY_NAME=release_key
+    export PUBLISH_METHOD=github
+    export GITHUB_REPO=owner/repo
+    export GITHUB_BRANCH=gh-pages
+    export GITHUB_TOKEN=supersecret
+    export ULRM_GIT_LOG
+    # shellcheck disable=SC2030
+    export PATH="$ULRM_FAKE:$PATH"
+    bash "$ROOT_DIR/bin/ulrm" publish > "$ULRM_REPO/publish.out" 2>&1
+) && ULRM_OK=1
+assert_eq "ulrm publish completes" "1" "$ULRM_OK"
+assert_false "ulrm removes persisted token from .git/config" \
+    grep -Fq 'supersecret' "$ULRM_REPO/github-pages/.git/config"
+assert_false "ulrm never logs the token" \
+    grep -Fq 'supersecret' "$ULRM_GIT_LOG" "$ULRM_REPO/publish.out"
+assert_false "ulrm never puts the token in git argv" \
+    grep -Fq 'supersecret' "$ULRM_GIT_LOG"
+assert_true "ulrm provides ephemeral git authentication" \
+    grep -Fq 'AUTH_ENV=set' "$ULRM_GIT_LOG"
 
 # Dependency plans: constraints are intersected and the plan is typed
 write_test_repo() {
@@ -492,6 +611,7 @@ EOF
             local log="$1" pkg="$2"
             is_proot() { return 1; }
             can_use_fuse() { return 1; }
+            # shellcheck disable=SC2031
             export PATH="$FAKE_BIN:$PATH"
             export ULPM_FAKE_BWRAP_LOG="$log"
             lpk_run_isolated --no-gui "$pkg" >/dev/null 2>&1

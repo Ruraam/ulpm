@@ -139,12 +139,21 @@ command -v gh >/dev/null 2>&1 || warn "gh (GitHub CLI) is recommended for easier
 info "Preparing GitHub Pages publish..."
 
 local gh_dir="$REPO_DIR/github-pages"
-repo_url="https://github.com/${GITHUB_REPO}.git"
+local repo_url="https://github.com/${GITHUB_REPO}.git"
 if [[ -n "$GITHUB_TOKEN" ]]; then
-repo_url="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPO}.git"
+    command -v base64 >/dev/null 2>&1 || error "base64 is required for ephemeral GitHub authentication"
+    local basic_auth
+    basic_auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\r\n')"
+    # Ephemeral configuration passed through the environment: git never
+    # writes it to .git/config and the token is not in argv or logs.
+    export GIT_CONFIG_COUNT=1
+    export GIT_CONFIG_KEY_0="http.https://github.com/.extraHeader"
+    export GIT_CONFIG_VALUE_0="Authorization: Basic ${basic_auth}"
 fi
 
 if [[ -d "$gh_dir/.git" ]]; then
+# Drop a token-bearing URL left by older versions before pulling.
+git -C "$gh_dir" remote set-url origin "$repo_url" 2>/dev/null || true
 git -C "$gh_dir" pull origin "$GITHUB_BRANCH" || true
 else
 mkdir -p "$REPO_DIR"
@@ -176,6 +185,8 @@ repo_slug="${GITHUB_REPO#*/}"
 info "Published at https://${owner}.github.io/${repo_slug}/"
 fi
 )
+
+unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 
 local owner repo_slug base_url
 owner="${GITHUB_REPO%%/*}"

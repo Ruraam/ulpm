@@ -86,21 +86,7 @@ resolve_stream_url() {
         }
 
         local download_url
-        download_url="$(jq -er --arg arch_re "$arch_regex" --arg universal_re "$universal_regex" '
-            if (.assets | type) != "array" then error("missing assets array") else . end
-            | ([.assets[]? | select((.name | type) == "string")
-               | select(.name | test("\\.lpk$"; "i"))
-               | select(.name | test($arch_re; "i"))
-               | .browser_download_url? | select(type == "string")][0] // empty)
-            // ([.assets[]? | select((.name | type) == "string")
-               | select(.name | test("\\.lpk$"; "i"))
-               | select(.name | test($universal_re; "i"))
-               | .browser_download_url? | select(type == "string")][0] // empty)
-            // ([.assets[]? | select((.name | type) == "string")
-               | select(.name | test("\\.lpk$"; "i"))
-               | .browser_download_url? | select(type == "string")][0] // empty)
-            // empty
-        ' <<< "$release_json" 2>/dev/null)" || download_url=""
+        download_url="$(_stream_select_release_asset "$release_json" "$arch_regex" "$universal_regex" || true)"
 
         if [[ -z "$download_url" ]]; then
             error "No .lpk release asset found in ${owner}/${repo} for architecture '${host_arch}'."
@@ -117,6 +103,132 @@ resolve_stream_url() {
     fi
 
     error "Unsupported stream source. Use an HTTP(S) URL, local .lpk file, or owner/repo[@tag]."
+    return 1
+}
+
+_stream_select_release_asset() {
+    local release_json="${1:-}" arch_regex="${2:-}" universal_regex="${3:-}"
+    jq -er --arg arch_re "$arch_regex" --arg universal_re "$universal_regex" '
+        if (.assets | type) != "array" then error("missing assets array") else . end
+        | ([.assets[]? | select((.name | type) == "string")
+           | select(.name | test("\\.lpk$"; "i"))
+           | select(.name | test($arch_re; "i"))
+           | .browser_download_url? | select(type == "string")][0] // empty)
+        // ([.assets[]? | select((.name | type) == "string")
+           | select(.name | test("\\.lpk$"; "i"))
+           | select(.name | test($universal_re; "i"))
+           | .browser_download_url? | select(type == "string")][0] // empty)
+        // empty
+    ' <<< "$release_json" 2>/dev/null
+}
+
+_stream_parse_authority() {
+    local url="${1:-}" scheme authority host port
+    [[ "$url" =~ ^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*) ]] || return 1
+    scheme="${BASH_REMATCH[1],,}"
+    authority="${BASH_REMATCH[2]}"
+    # Userinfo in a URL is ambiguous and never needed for GitHub downloads.
+    [[ "$authority" != *@* ]] || return 1
+    host="${authority%%:*}"
+    port=""
+    [[ "$authority" == *:* ]] && port="${authority##*:}"
+    host="${host%.}"
+    host="${host,,}"
+    [[ -n "$host" ]] || return 1
+    printf '%s\t%s\t%s\n' "$scheme" "$host" "$port"
+}
+
+# GitHub credentials are only ever attached to HTTPS GitHub hosts.
+_stream_github_auth_allowed() {
+    local url="${1:-}" parsed scheme host port
+    parsed="$(_stream_parse_authority "$url")" || return 1
+    IFS=$'\t' read -r scheme host port <<< "$parsed"
+    [[ "$scheme" == "https" ]] || return 1
+    [[ -z "$port" || "$port" == "443" ]] || return 1
+    case "$host" in
+        github.com|api.github.com|codeload.github.com|objects.githubusercontent.com|raw.githubusercontent.com|release-assets.githubusercontent.com)
+            return 0
+            ;;
+        *.githubusercontent.com)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+_stream_auth_header() {
+    local url="${1:-}" token="${2:-}"
+    [[ -n "$token" ]] || return 1
+    _stream_github_auth_allowed "$url" || return 1
+    printf 'Authorization: Bearer %s\n' "$token"
+}
+
+_stream_resolve_location() {
+    local base="${1:-}" loc="${2:-}" scheme authority base_path dir
+    [[ "$base" =~ ^([A-Za-z][A-Za-z0-9+.-]*)://([^/?#]*) ]] || return 1
+    scheme="${BASH_REMATCH[1]}"
+    authority="${BASH_REMATCH[2]}"
+    case "$loc" in
+        http://*|https://*) printf '%s\n' "$loc" ;;
+        //*) printf '%s:%s\n' "$scheme" "$loc" ;;
+        /*) printf '%s://%s%s\n' "$scheme" "$authority" "$loc" ;;
+        *)
+            local origin="$scheme://$authority"
+            base_path="${base#"$origin"}"
+            base_path="${base_path%%\?*}"
+            base_path="${base_path%%#*}"
+            dir="${base_path%/*}"
+            [[ "$dir" == "$base_path" ]] && dir=""
+            printf '%s://%s%s/%s\n' "$scheme" "$authority" "${dir%/}" "$loc"
+            ;;
+    esac
+}
+
+# Follow redirects one hop at a time so the Authorization header is decided
+# per URL, never inherited from the previous host.
+_stream_curl_fetch() {
+    local url="${1:-}" out="${2:-}" token="${3:-}"
+    local current="$url" hops=0 max_hops=10 headers http_code location header auth_cfg
+    local -a curl_opts=(-sS --connect-timeout 20 --retry 2)
+    [[ -t 2 ]] && curl_opts+=(--progress-bar)
+
+    while (( hops < max_hops )); do
+        headers="$(mktemp "${TMPDIR:-/tmp}/ulpm-stream-hdr.XXXXXX")" || return 1
+        auth_cfg=""
+        local -a auth=()
+        if header="$(_stream_auth_header "$current" "$token")"; then
+            auth_cfg="$(mktemp "${TMPDIR:-/tmp}/ulpm-stream-auth.XXXXXX")" || { rm -f -- "$headers"; return 1; }
+            chmod 600 -- "$auth_cfg" 2>/dev/null || true
+            header="${header//\\/\\\\}"
+            header="${header//\"/\\\"}"
+            printf 'header = "%s"\n' "$header" > "$auth_cfg" || {
+                rm -f -- "$headers" "$auth_cfg"
+                return 1
+            }
+            auth=(-K "$auth_cfg")
+        fi
+        if ! http_code="$(curl "${curl_opts[@]}" "${auth[@]}" -o "$out" -D "$headers" -w '%{http_code}' "$current")"; then
+            rm -f -- "$headers" ${auth_cfg:+"$auth_cfg"}
+            return 1
+        fi
+        case "$http_code" in
+            301|302|303|307|308)
+                location="$(awk 'tolower($1) == "location:" {sub(/\r$/,""); sub(/^[^:]*:[[:space:]]*/,""); print}' "$headers" | tail -n 1)"
+                rm -f -- "$headers" ${auth_cfg:+"$auth_cfg"}
+                [[ -n "$location" ]] || return 1
+                current="$(_stream_resolve_location "$current" "$location")" || return 1
+                hops=$((hops + 1))
+                ;;
+            2*)
+                rm -f -- "$headers" ${auth_cfg:+"$auth_cfg"}
+                return 0
+                ;;
+            *)
+                rm -f -- "$headers" ${auth_cfg:+"$auth_cfg"}
+                return 1
+                ;;
+        esac
+    done
     return 1
 }
 
@@ -173,16 +285,9 @@ cmd_stream() (
 
     log "Streaming package into volatile storage ($ram_base)..."
 
-    local curl_opts=(-fL --retry 2 --connect-timeout 20)
-    if [[ -t 2 ]]; then
-        curl_opts+=(--progress-bar)
-    else
-        curl_opts+=(-sS)
-    fi
-
-    local auth_header=() token
-    if declare -F get_github_token >/dev/null 2>&1 && token="$(get_github_token)"; then
-        auth_header=(-H "Authorization: Bearer $token")
+    local token=""
+    if declare -F get_github_token >/dev/null 2>&1; then
+        token="$(get_github_token 2>/dev/null || true)"
     fi
 
     if [[ "$target_url" == file://* ]]; then
@@ -191,7 +296,7 @@ cmd_stream() (
             error "Failed to copy local package: $source_file"
             return 1
         fi
-    elif ! curl "${auth_header[@]}" "${curl_opts[@]}" "$target_url" -o "$tmp_lpk"; then
+    elif ! _stream_curl_fetch "$target_url" "$tmp_lpk" "$token"; then
         error "Failed to stream package from: $target_url"
         return 1
     fi

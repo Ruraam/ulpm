@@ -236,7 +236,8 @@ Override with `ULPM_SECCOMP_FILTER`. ULPM does not ship a default filter; withou
 - `installed.db` and private keys are mode `0600`.
 - Key and trust directories are mode `0700`.
 - `GITHUB_TOKEN` is read from the environment or `ulpm.conf`.
-- Tokens are passed to `curl` through a private config file, not on the command line.
+- GitHub credentials are only attached to HTTPS GitHub hosts (and `*.githubusercontent.com`). Redirects are followed one hop at a time, so a redirect to another host is requested without the credential. Tokens are passed to `curl` through a private config file, not on the command line.
+- `ulrm` uses ephemeral git configuration from the environment for GitHub pushes. It never writes the token into `.git/config`, git arguments or logs, and it resets a token-bearing remote URL left by older versions.
 - Application sandboxes do not inherit tokens or arbitrary environment variables.
 
 ## Recommendations
