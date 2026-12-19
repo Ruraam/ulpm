@@ -153,7 +153,8 @@ The target is resolved and signature-checked before execution. Without a working
 | `--gaming` | Select the named `gaming` compatibility profile (consented as part of the request) |
 | `--desktop` | Select the named `desktop-compat` compatibility profile |
 | `--compat <profile>` | Select a named compatibility profile explicitly |
-| `--strict` | Reduce the granted set: no network, GPU/DRI, input, Downloads or removable media; isolate `$HOME`; use the seccomp filter if configured |
+| `--strict` | Capability ceiling for app and rootfs: no network, session or system D-Bus, audio, input, GPU/DRI, media, shared `/dev/shm`, custom binds or framebuffer; home isolated, Downloads off; X11 off, Wayland allowed. Seccomp is applied only if you provide a filter |
+| `--dbus-unfiltered` | Explicitly allow an unfiltered session bus when no proxy is available; ignored under `--strict` |
 | `--offline`, `--no-net` | Disable network access |
 | `--net` | Keep network access enabled (cannot exceed what was requested and granted) |
 | `--no-gpu` | Disable GPU and `/dev/dri` access |

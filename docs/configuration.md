@@ -239,8 +239,9 @@ Changing the publisher or widening the requested permissions invalidates the rec
 | `ULPM_ALLOW_UNSIGNED` | unset | `1` allows unsigned packages only when strict signatures are disabled |
 | `ULPM_ALLOW_KEY_ROTATION` | unset | `1` accepts a publisher fingerprint change |
 | `ULPM_UNSAFE_NO_SANDBOX` | unset | `1` allows execution without Bubblewrap |
-| `ULPM_SECCOMP_FILTER` | `~/.config/ulpm/seccomp/default.bpf` | Seccomp filter used by `--strict` |
-| `ULPM_DBUS_EXTRA` | unset | Extra `xdg-dbus-proxy` arguments |
+| `ULPM_SECCOMP_FILTER` | `~/.config/ulpm/seccomp/default.bpf` | Optional seccomp filter applied by `--strict` |
+| `ULPM_DBUS_EXTRA` | unset | Extra validated `xdg-dbus-proxy` `--talk`/`--own` arguments |
+| `ULPM_DBUS_UNFILTERED` | `0` | `1` explicitly allows an unfiltered session bus when no proxy is available (ignored under `--strict`) |
 
 ### Build and packaging
 

@@ -71,7 +71,7 @@ Additional recommendations:
 1. Verify publisher keys through a separate trusted channel before `ulpm trust`.
 2. Keep release keys offline and separate from build machines.
 3. Serve repositories over HTTPS.
-4. Install `xdg-dbus-proxy` and use `--strict` with a seccomp profile for untrusted packages.
+4. Install `xdg-dbus-proxy` and use `--strict` for untrusted packages; optionally provide a seccomp profile (none is shipped).
 5. Prefer Wayland over X11.
 6. Audit permissions with `ulpm permissions <app>` and `ulpm inspect <package.lpk>`.
 7. Do not export the unsafe override variables in shell profiles.

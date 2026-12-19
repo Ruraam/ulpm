@@ -198,7 +198,12 @@ When `xdg-dbus-proxy` is installed and a session bus is available, ULPM starts a
 - Additional `permissions.dbus.session.talk` and `own` rules
 - Extra rules from `ULPM_DBUS_EXTRA`
 
-Without a proxy, the session socket is bound directly and filtering is not available.
+Fail-closed behavior:
+
+- Manifest `talk`/`own` rules are validated before the proxy starts. An invalid rule aborts the run; it never falls back to a wider bus.
+- If the proxy is missing or fails to start, there is **no** session bus. The only exception is an explicit user opt-in to unfiltered access: `--dbus-unfiltered` or `ULPM_DBUS_UNFILTERED=1`.
+- A manifest cannot select unfiltered access by itself. Session mode only exposes the host bus at a distinct path when the user explicitly opted in.
+- `--strict` removes the session bus entirely, including the unfiltered opt-in.
 
 ## Runtime profiles
 
@@ -208,7 +213,7 @@ Named compatibility profiles are explicit and are part of the requested set (so 
 | :--- | :--- |
 | `desktop-compat` (`--desktop`) | Network, GPU, audio, GUI, DRI, input, Downloads read-write, removable media read-only |
 | `gaming` (`--gaming`) | Network, GPU, audio, GUI, DRI, input, hidraw, USB, Downloads read-write |
-| `strict` (`--strict`) | Reduction only: network off, GPU/DRI off, input off, home isolated, Downloads/removable media off, system D-Bus and shared memory off |
+| `strict` (`--strict`) | Ceiling applied to app and rootfs modes: no network, no session or system D-Bus, no custom binds, no `/media`, `/run/media`, `/mnt`, no shared `/dev/shm`, no audio, no input/hidraw/USB/KVM, no GPU/DRI, no framebuffer, home isolated, Downloads off; X11 off, Wayland allowed |
 
 Use `--compat <profile>` to select a named profile explicitly. Unknown names are rejected.
 
@@ -222,18 +227,19 @@ Individual flags:
 | `--no-audio` | Audio off |
 | `--no-gui` | GUI off; IPC unshared |
 | `--no-input` | Input devices off |
+| `--dbus-unfiltered` | Explicitly allow an unfiltered session bus if no proxy is available (never in `--strict`) |
 
 CLI flags take precedence over profiles. Kill switches can only reduce what was granted; they never add a permission. For example, `--gaming --no-audio` keeps gaming device access but disables audio.
 
 ## Seccomp
 
-In `--strict` mode, ULPM loads a seccomp BPF filter when one exists at:
+ULPM does not ship a seccomp BPF filter. In `--strict` mode it applies one only when you provide it at:
 
 ```text
 ~/.config/ulpm/seccomp/default.bpf
 ```
 
-Override the path with `ULPM_SECCOMP_FILTER`. If the file is absent, no seccomp filter is applied.
+Override the path with `ULPM_SECCOMP_FILTER`. If the file is absent, no seccomp filter is applied; the other `--strict` restrictions still apply.
 
 ## Environment
 
@@ -314,7 +320,7 @@ Delete the file or run `ulpm permissions reset <app>` to return to package defau
 
 - X11 has no strong per-window isolation; `--no-gui` is the only reliable display boundary.
 - GPU access and shared `/dev/shm` increase the attack surface.
-- Direct D-Bus fallback without `xdg-dbus-proxy` exposes the unfiltered session bus.
+- Unfiltered session D-Bus is available only with an explicit `--dbus-unfiltered` / `ULPM_DBUS_UNFILTERED=1` opt-in; it exposes the whole session bus.
 - `read-write` home access, custom binds, USB and KVM access are powerful grants.
 - Consent records are per user and per publisher fingerprint; they do not make an untrusted package trustworthy.
 - Application data under `~/.var/app/<app_id>` survives removal unless `--purge` is used.
