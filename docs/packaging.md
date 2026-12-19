@@ -49,6 +49,7 @@ Defaults:
 | `--no-scan`, `--fast` | Skip dynamic library bundling |
 | `--shared` | Mark the output as a shared runtime (`shared: true`) |
 | `--runtime <id>` | Declare a shared runtime dependency |
+| `--compat <profile>` | Bake an explicit named compatibility profile (`desktop-compat`, `gaming`) into the manifest |
 | `--dependency <id>` | Add a dependency; repeatable |
 | `--depends <id[op version]>` | Same as `--dependency` |
 
@@ -74,7 +75,7 @@ root/
   ...
 ```
 
-The entrypoint is auto-detected. A manifest is generated with ID `io.lpk.<name>`, the selected architecture, default permissions and an empty dependency list.
+The entrypoint is auto-detected. A manifest is generated with ID `io.lpk.<name>`, the selected architecture, least-privilege permissions (no network, GPU, audio, GUI, devices, Downloads or removable media; isolated home) and an empty dependency list. Use `--compat desktop-compat` (or another named profile) when a broad compatibility set is intended; the profile name is recorded in `compat_profile` and shown during consent.
 
 #### Pre-structured source
 

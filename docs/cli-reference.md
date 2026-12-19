@@ -29,7 +29,7 @@ Names are matched case-insensitively as a fallback in `run` and `remove`.
 ### `install`
 
 ```bash
-ulpm install [--repo <name>] [--reinstall] [--dry-run] <target>
+ulpm install [--repo <name>] [--reinstall] [--dry-run] [--accept-permissions] <target>
 ```
 
 | Option | Description |
@@ -37,6 +37,7 @@ ulpm install [--repo <name>] [--reinstall] [--dry-run] <target>
 | `--repo`, `-r <name>` | Resolve the package only from the named repository |
 | `--reinstall` | Reinstall even if the same version is already installed |
 | `--dry-run` | Resolve and report without downloading or changing state |
+| `--accept-permissions` | Grant the package's requested permissions without prompting (otherwise an interactive install asks, and a non-interactive install defers to first run) |
 
 Targets:
 
@@ -149,11 +150,12 @@ The target is resolved and signature-checked before execution. Without a working
 
 | Flag | Effect |
 | :--- | :--- |
-| `--gaming` | Enable GPU, DRI, audio, input, hidraw and USB access |
-| `--strict` | Disable network, GPU/DRI and input, isolate `$HOME`, disable Downloads, and use the seccomp filter if configured |
-| `--desktop` | Enable GUI, GPU and audio |
+| `--gaming` | Select the named `gaming` compatibility profile (consented as part of the request) |
+| `--desktop` | Select the named `desktop-compat` compatibility profile |
+| `--compat <profile>` | Select a named compatibility profile explicitly |
+| `--strict` | Reduce the granted set: no network, GPU/DRI, input, Downloads or removable media; isolate `$HOME`; use the seccomp filter if configured |
 | `--offline`, `--no-net` | Disable network access |
-| `--net` | Re-enable network access (overrides a manifest default within the current run) |
+| `--net` | Keep network access enabled (cannot exceed what was requested and granted) |
 | `--no-gpu` | Disable GPU and `/dev/dri` access |
 | `--no-audio` | Disable audio devices and sockets |
 | `--no-gui` | Disable X11/Wayland; also isolates IPC |
@@ -201,6 +203,8 @@ Writes a persistent JSON fragment to `~/.config/ulpm/overrides/<app_id>.json`, m
 | `--share-home-ro` | `permissions.filesystem.home = "read"` |
 | `--gaming` | GPU, audio, DRI, input, hidraw, USB |
 | `--strict` | No network, no GPU/DRI, isolated home, no Downloads |
+
+Overrides change the requested set only: a widened override invalidates the stored consent hash and triggers a new prompt (or least privilege in a non-interactive run).
 | `key=value` | Arbitrary jq path; a leading `.` is optional |
 
 Examples:
@@ -215,11 +219,13 @@ ulpm override myapp '.permissions.filesystem.downloads="read"'
 ### `permissions`
 
 ```bash
-ulpm permissions <name|app_id>
+ulpm permissions [show] <name|app_id>
+ulpm permissions grant <name|app_id>
+ulpm permissions revoke <name|app_id>
 ulpm permissions reset <name|app_id>
 ```
 
-Shows the effective merged permissions and whether local overrides are active. `reset` deletes the override file.
+Shows the requested and granted permissions, publisher fingerprint, compatibility profile and whether local overrides are active. `grant` records consent for the current requested set, `revoke` removes it (the next run prompts or uses least privilege), and `reset` deletes the override file.
 
 Alias: `perms`.
 

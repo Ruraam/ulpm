@@ -46,9 +46,23 @@ resolve_host_downloads_dir() {
         done
     fi
 
-    candidate="${candidate:-$HOME/Downloads}"
-    mkdir -p "$candidate" 2>/dev/null || candidate="$HOME"
-    printf '%s\n' "$candidate"
+    if [[ -z "$candidate" || "$candidate" == "$HOME" ]]; then
+        candidate="$HOME/Downloads"
+        mkdir -p -- "$candidate" 2>/dev/null || return 1
+    fi
+
+    [[ -d "$candidate" ]] || return 1
+    local real
+    real="$(realpath -e -- "$candidate" 2>/dev/null)" || return 1
+    if [[ "$real" == "$HOME" ]]; then
+        warn "Refusing to expose the whole home directory as Downloads: $candidate"
+        return 1
+    fi
+    if _ulpm_path_is_sensitive "$real"; then
+        warn "Refusing unsafe Downloads target: $candidate -> $real"
+        return 1
+    fi
+    printf '%s\n' "$real"
 }
 
 setup_sandbox_downloads_links() {
@@ -377,8 +391,45 @@ lpk_is_rootfs() {
     return 1
 }
 
+# Optional host exposures are emitted only for explicitly granted
+# capabilities. Every element is a separate bwrap argument.
+_ulpm_host_exposure_args() {
+    local granted_json="${1:-}" media system_dbus shared fb
+    media="$(jq -r '.filesystem.removable // "none"' <<< "$granted_json" 2>/dev/null || printf 'none')"
+    system_dbus="$(jq -r '.dbus.system // false' <<< "$granted_json" 2>/dev/null || printf 'false')"
+    shared="$(jq -r '.ipc.shared_memory // false' <<< "$granted_json" 2>/dev/null || printf 'false')"
+    fb="$(jq -r '.devices.framebuffer // false' <<< "$granted_json" 2>/dev/null || printf 'false')"
+
+    if [[ "$shared" == "true" ]]; then
+        printf '%s\n' '--dev-bind' '/dev/shm' '/dev/shm'
+    else
+        printf '%s\n' '--tmpfs' '/dev/shm'
+    fi
+
+    case "$media" in
+        read)
+            printf '%s\n' '--ro-bind-try' '/media' '/media' \
+                '--ro-bind-try' '/run/media' '/run/media' \
+                '--ro-bind-try' '/mnt' '/mnt'
+            ;;
+        read-write)
+            printf '%s\n' '--bind-try' '/media' '/media' \
+                '--bind-try' '/run/media' '/run/media' \
+                '--bind-try' '/mnt' '/mnt'
+            ;;
+    esac
+
+    if [[ "$system_dbus" == "true" ]]; then
+        printf '%s\n' '--bind-try' '/run/dbus/system_bus_socket' '/run/dbus/system_bus_socket'
+    fi
+    if [[ "$fb" == "true" ]]; then
+        printf '%s\n' '--dev-bind-try' '/dev/fb0' '/dev/fb0'
+    fi
+    return 0
+}
+
 lpk_run_rootfs() {
-    # SIGNATURE UNCHANGED — 10 positionals + "$@"
+    # 11 positionals + "$@": granted permission JSON is the 11th argument.
     local mnt_dir="$1"
     local app_id="$2"
     local exec_bin="$3"
@@ -389,13 +440,30 @@ lpk_run_rootfs() {
     local disable_gui="$8"
     local disable_input="${9:-false}"
     local custom_binds_ref="${10:-}"
-    shift 10 2>/dev/null || shift $#
+    local granted_json="${11:-}"
+    shift 11 2>/dev/null || shift $#
+
+    [[ -n "$granted_json" ]] || granted_json="$(_ulpm_permissions_minimal)"
+    jq -e 'type == "object"' <<< "$granted_json" >/dev/null 2>&1 || {
+        error "Invalid granted permissions for rootfs sandbox."
+        return 1
+    }
 
     local -a cbinds=()
     if [[ -n "$custom_binds_ref" ]]; then
         local -n _bind_source="$custom_binds_ref"
         cbinds=("${_bind_source[@]}")
     fi
+
+    local g_gpu g_audio g_gui g_input
+    g_gpu="$(jq -r '.gpu' <<< "$granted_json")"
+    g_audio="$(jq -r '.audio' <<< "$granted_json")"
+    g_gui="$(jq -r '.gui' <<< "$granted_json")"
+    g_input="$(jq -r '.devices.input' <<< "$granted_json")"
+    [[ "$g_gpu" == "true" ]] || disable_gpu=true
+    [[ "$g_audio" == "true" ]] || disable_audio=true
+    [[ "$g_gui" == "true" ]] || disable_gui=true
+    [[ "$g_input" == "true" ]] || disable_input=true
 
     local rootfs_dir="$mnt_dir"
     _ulpm_payload_root "$mnt_dir" >/dev/null || return 1
@@ -432,9 +500,16 @@ lpk_run_rootfs() {
     run_uid="$(id -u)"
     run_user_dir="${XDG_RUNTIME_DIR:-/run/user/$run_uid}"
 
-    local dl_host_dir
-    dl_host_dir="$(resolve_host_downloads_dir)"
-    setup_sandbox_downloads_links "$app_data_dir/home" "$dl_host_dir"
+    local dl_mode dl_host_dir=""
+    dl_mode="$(jq -r '.filesystem.downloads' <<< "$granted_json")"
+    if [[ "$dl_mode" != "none" ]]; then
+        dl_host_dir="$(resolve_host_downloads_dir 2>/dev/null || true)"
+        if [[ -n "$dl_host_dir" ]]; then
+            setup_sandbox_downloads_links "$app_data_dir/home" "$dl_host_dir"
+        else
+            warn "Host Downloads directory is unavailable or unsafe; no Downloads bind."
+        fi
+    fi
 
     local entrypoint="${exec_bin:-/bin/sh}"
     if [[ -z "$exec_bin" || "$exec_bin" == "/bin/main" ]]; then
@@ -480,7 +555,6 @@ lpk_run_rootfs() {
         --chdir "$HOME"
         --proc /proc
         --dev /dev
-        --dev-bind /dev/shm /dev/shm
         --ro-bind /sys /sys
         --tmpfs /tmp
         --tmpfs /run
@@ -489,12 +563,18 @@ lpk_run_rootfs() {
         --bind "$app_data_dir/.home-mnt" /home
         --bind "$app_data_dir/home" "$HOME"
         --bind "$app_data_dir/tmp" /tmp
-        --bind "$dl_host_dir" "$dl_host_dir"
-        --bind-try /media /media
-        --bind-try /run/media /run/media
-        --bind-try /mnt /mnt
-        --bind-try /run/dbus/system_bus_socket /run/dbus/system_bus_socket
     )
+
+    local -a exposure_args=()
+    mapfile -t exposure_args < <(_ulpm_host_exposure_args "$granted_json")
+    bwrap_args+=("${exposure_args[@]}")
+
+    if [[ -n "$dl_host_dir" ]]; then
+        case "$dl_mode" in
+            read) bwrap_args+=(--ro-bind "$dl_host_dir" "$dl_host_dir") ;;
+            read-write) bwrap_args+=(--bind "$dl_host_dir" "$dl_host_dir") ;;
+        esac
+    fi
 
     if [[ "$disable_gui" == "true" || -z "${DISPLAY:-}" ]]; then
         bwrap_args+=(--unshare-ipc)
@@ -536,7 +616,6 @@ lpk_run_rootfs() {
     fi
 
     bwrap_args+=(
-        --dev-bind-try /dev/fb0 /dev/fb0
         --ro-bind-try /run/udev /run/udev
     )
 
@@ -586,16 +665,19 @@ lpk_run_rootfs() {
     for b in "${cbinds[@]}"; do
         local h_dir="${b%%:*}"
         local d_dir="${b#*:}"
-        if [[ -e "$h_dir" ]]; then
-            local real_h
-            real_h="$(realpath -e -- "$h_dir" 2>/dev/null || true)"
-            if [[ -n "$real_h" ]] && _ulpm_valid_bind_dest "$d_dir"; then
-                bwrap_args+=(--bind "$real_h" "$d_dir")
-            else
-                warn "Skipping unsafe bind mapping: $h_dir -> $d_dir"
-            fi
-        else
+        local real_h rc=0
+        real_h="$(_ulpm_resolve_bind_source "$h_dir")" || rc=$?
+        if (( rc == 2 )); then
+            error "Refusing sensitive host bind source: $h_dir"
+            return 1
+        elif (( rc != 0 )); then
             warn "Host bind source does not exist: $h_dir"
+            continue
+        fi
+        if _ulpm_valid_bind_dest "$d_dir"; then
+            bwrap_args+=(--bind "$real_h" "$d_dir")
+        else
+            warn "Skipping unsafe bind mapping: $h_dir -> $d_dir"
         fi
     done
 
@@ -624,6 +706,7 @@ lpk_run_isolated() {
     local cli_no_gui=false
     local cli_no_input=false
     local cli_profile=""
+    local cli_compat=""
     local custom_binds=()
 
     while [[ $# -gt 0 ]]; do
@@ -638,6 +721,19 @@ lpk_run_isolated() {
                 ;;
             --desktop)
                 cli_profile="desktop"
+                shift
+                ;;
+            --compat)
+                if [[ -n "${2:-}" ]]; then
+                    cli_compat="$2"
+                    shift 2
+                else
+                    error "--compat requires a profile name"
+                    return 1
+                fi
+                ;;
+            --compat=*)
+                cli_compat="${1#--compat=}"
                 shift
                 ;;
             --offline|--no-net)
@@ -820,17 +916,6 @@ lpk_run_isolated() {
         log "Session mode: $ULPM_SESSION_MODE${ULPM_SESSION_CMD:+ (cmd: $ULPM_SESSION_CMD)}"
     fi
 
-    if lpk_is_rootfs "$mnt_dir" "$manifest_file"; then
-        local exec_bin="bin/main"
-        [[ -n "$manifest_file" ]] && exec_bin="$(jq -r '.exec // "bin/main"' "$manifest_file" 2>/dev/null || echo "bin/main")"
-        local rootfs_rc=0
-        lpk_run_rootfs "$mnt_dir" "$app_id" "$exec_bin" "$cli_force_offline" "true" \
-            "$cli_no_gpu" "$cli_no_audio" "$cli_no_gui" "$cli_no_input" custom_binds "$@" || rootfs_rc=$?
-        _cleanup_sandbox_instance
-        trap - EXIT
-        return "$rootfs_rc"
-    fi
-
     local effective_json="{}"
     if declare -F manifest_resolve_effective >/dev/null 2>&1; then
         effective_json="$(manifest_resolve_effective "$manifest_file" "$app_id")"
@@ -838,46 +923,89 @@ lpk_run_isolated() {
         effective_json="$(cat "$manifest_file")"
     fi
 
-    local exec_bin is_chromium allow_net allow_gpu allow_audio allow_gui
-    local dev_dri dev_input dev_hidraw dev_usb dev_kvm home_mode dl_mode
+    local exec_bin is_chromium
     local req_runtime req_abi
-
     exec_bin="$(manifest_get "$effective_json" '.exec' "bin/main")"
     is_chromium="$(manifest_get "$effective_json" '.chromium' "false")"
     req_runtime="$(manifest_get "$effective_json" '.runtime' "")"
     req_abi="$(manifest_get "$effective_json" '.runtime_abi' "default")"
 
-    allow_net="$(jq -r 'if has("permissions") then (.permissions.network // false) else (if has("network") then .network else true end) end' <<< "$effective_json")"
-    allow_gpu="$(jq -r 'if has("permissions") then (.permissions.gpu // true) else true end' <<< "$effective_json")"
-    allow_audio="$(jq -r 'if has("permissions") then (.permissions.audio // true) else true end' <<< "$effective_json")"
-    allow_gui="$(jq -r 'if has("permissions") then (.permissions.gui // true) else true end' <<< "$effective_json")"
-
-    home_mode="$(manifest_get "$effective_json" '.permissions.filesystem.home' "isolated")"
-    dl_mode="$(manifest_get "$effective_json" '.permissions.filesystem.downloads' "read-write")"
-
-    dev_dri="$(jq -r '.permissions.devices.dri // true' <<< "$effective_json")"
-    dev_input="$(jq -r '.permissions.devices.input // true' <<< "$effective_json")"
-    dev_hidraw="$(jq -r '.permissions.devices.hidraw // false' <<< "$effective_json")"
-    dev_usb="$(jq -r '.permissions.devices.usb // false' <<< "$effective_json")"
-    dev_kvm="$(jq -r '.permissions.devices.kvm // false' <<< "$effective_json")"
-
+    # Canonical requested permissions. Broad compatibility profiles only apply
+    # when explicitly named by the manifest or the CLI.
+    local requested_json granted_json profile_name=""
+    requested_json="$(_ulpm_permissions_normalize "$effective_json")" || {
+        _cleanup_sandbox_instance
+        trap - EXIT
+        return 1
+    }
+    profile_name="$(jq -r '.compat_profile // empty' <<< "$effective_json" 2>/dev/null || true)"
     case "$cli_profile" in
-        gaming)
-            allow_gpu=true; allow_audio=true; dev_dri=true; dev_input=true; dev_hidraw=true; dev_usb=true
-            ;;
-        strict)
-            allow_net=false; allow_gpu=false; dev_dri=false; dev_input=false; home_mode="isolated"; dl_mode="none"
-            ;;
-        desktop)
-            allow_gpu=true; allow_audio=true; allow_gui=true
-            ;;
+        gaming)  profile_name="gaming" ;;
+        desktop) profile_name="desktop-compat" ;;
     esac
+    [[ -n "$cli_compat" ]] && profile_name="$cli_compat"
+    if [[ -n "$profile_name" ]]; then
+        requested_json="$(_ulpm_permissions_with_profile "$requested_json" "$profile_name")" || {
+            _cleanup_sandbox_instance
+            trap - EXIT
+            return 1
+        }
+    fi
 
-    [[ "$cli_force_offline" == "true" ]] && allow_net=false
-    [[ "$cli_no_gpu" == "true" ]] && { allow_gpu=false; dev_dri=false; }
-    [[ "$cli_no_audio" == "true" ]] && allow_audio=false
-    [[ "$cli_no_gui" == "true" ]] && allow_gui=false
-    [[ "$cli_no_input" == "true" ]] && dev_input=false
+    local publisher_fp
+    publisher_fp="$(package_publisher_fingerprint "$pkg_path" 2>/dev/null || true)"
+    granted_json="$(_ulpm_consent_resolve "$app_id" "$requested_json" "${publisher_fp:-unknown}" "$profile_name")" || {
+        error "Could not resolve consented permissions for '$app_id'."
+        _cleanup_sandbox_instance
+        trap - EXIT
+        return 1
+    }
+
+    # CLI kill switches can only reduce the consented set.
+    local reductions='.'
+    if [[ "$cli_profile" == "strict" ]]; then
+        reductions+=' | .network=false | .gpu=false | .devices.dri=false | .devices.input=false'
+        reductions+=' | .devices.framebuffer=false | .ipc.shared_memory=false | .dbus.system=false'
+        reductions+=' | .filesystem.home="isolated" | .filesystem.downloads="none" | .filesystem.removable="none"'
+    fi
+    [[ "$cli_force_offline" == "true" ]] && reductions+=' | .network=false'
+    [[ "$cli_no_gpu" == "true" ]] && reductions+=' | .gpu=false | .devices.dri=false'
+    [[ "$cli_no_audio" == "true" ]] && reductions+=' | .audio=false'
+    [[ "$cli_no_gui" == "true" ]] && reductions+=' | .gui=false'
+    [[ "$cli_no_input" == "true" ]] && reductions+=' | .devices.input=false'
+    if [[ "$reductions" != "." ]]; then
+        granted_json="$(jq -c "$reductions" <<< "$granted_json")" || {
+            error "Could not apply sandbox restrictions."
+            _cleanup_sandbox_instance
+            trap - EXIT
+            return 1
+        }
+    fi
+
+    if lpk_is_rootfs "$mnt_dir" "$manifest_file"; then
+        local rootfs_rc=0
+        lpk_run_rootfs "$mnt_dir" "$app_id" "$exec_bin" "$cli_force_offline" "$(jq -r '.network' <<< "$granted_json")" \
+            "$cli_no_gpu" "$cli_no_audio" "$cli_no_gui" "$cli_no_input" custom_binds "$granted_json" "$@" || rootfs_rc=$?
+        _cleanup_sandbox_instance
+        trap - EXIT
+        return "$rootfs_rc"
+    fi
+
+    local allow_net allow_gpu allow_audio allow_gui
+    local dev_dri dev_input dev_hidraw dev_usb dev_kvm
+    local home_mode dl_mode
+
+    allow_net="$(jq -r '.network' <<< "$granted_json")"
+    allow_gpu="$(jq -r '.gpu' <<< "$granted_json")"
+    allow_audio="$(jq -r '.audio' <<< "$granted_json")"
+    allow_gui="$(jq -r '.gui' <<< "$granted_json")"
+    home_mode="$(jq -r '.filesystem.home' <<< "$granted_json")"
+    dl_mode="$(jq -r '.filesystem.downloads' <<< "$granted_json")"
+    dev_dri="$(jq -r '.devices.dri' <<< "$granted_json")"
+    dev_input="$(jq -r '.devices.input' <<< "$granted_json")"
+    dev_hidraw="$(jq -r '.devices.hidraw' <<< "$granted_json")"
+    dev_usb="$(jq -r '.devices.usb' <<< "$granted_json")"
+    dev_kvm="$(jq -r '.devices.kvm' <<< "$granted_json")"
 
     local app_data_dir="$HOME/.var/app/$app_id"
     mkdir -p "$app_data_dir/home" "$app_data_dir/config" "$app_data_dir/data" "$app_data_dir/cache"
@@ -886,8 +1014,15 @@ lpk_run_isolated() {
     run_uid="$(id -u)"
     run_user_dir="${XDG_RUNTIME_DIR:-/run/user/$run_uid}"
 
-    dl_host_dir="$(resolve_host_downloads_dir)"
-    setup_sandbox_downloads_links "$app_data_dir/home" "$dl_host_dir"
+    dl_host_dir=""
+    if [[ "$dl_mode" != "none" ]]; then
+        dl_host_dir="$(resolve_host_downloads_dir 2>/dev/null || true)"
+        if [[ -n "$dl_host_dir" ]]; then
+            setup_sandbox_downloads_links "$app_data_dir/home" "$dl_host_dir"
+        else
+            warn "Host Downloads directory is unavailable or unsafe; no Downloads bind."
+        fi
+    fi
 
     local clean_exec="${exec_bin#/}"
     if [[ "$clean_exec" =~ (^|/)\.\.(/|$) ]]; then
@@ -1043,16 +1178,15 @@ EOF
         --chdir "$HOME"
         --proc /proc
         --dev /dev
-        --dev-bind /dev/shm /dev/shm
         --ro-bind /sys /sys
         --tmpfs /tmp
         --tmpfs /run
         --tmpfs /var/tmp
-        --bind-try /media /media
-        --bind-try /run/media /run/media
-        --bind-try /mnt /mnt
-        --bind-try /run/dbus/system_bus_socket /run/dbus/system_bus_socket
     )
+
+    local -a exposure_args=()
+    mapfile -t exposure_args < <(_ulpm_host_exposure_args "$granted_json")
+    bwrap_args+=("${exposure_args[@]}")
 
     if [[ -n "$runtime_root" && -d "$runtime_root/usr" ]]; then
         bwrap_args+=(--ro-bind "$runtime_root/usr" /usr)
@@ -1073,33 +1207,62 @@ EOF
     fi
 
     case "$home_mode" in
-        isolated)      bwrap_args+=(--bind "$app_data_dir/home" "$HOME") ;;
-        read|ro)       bwrap_args+=(--ro-bind "$HOME" "$HOME") ;;
-        read-write|rw) bwrap_args+=(--bind "$HOME" "$HOME") ;;
-        *)             bwrap_args+=(--bind "$app_data_dir/home" "$HOME") ;;
+        isolated)  bwrap_args+=(--bind "$app_data_dir/home" "$HOME") ;;
+        read)      bwrap_args+=(--ro-bind "$HOME" "$HOME") ;;
+        read-write) bwrap_args+=(--bind "$HOME" "$HOME") ;;
+        *)
+            error "Unknown home filesystem mode: $home_mode"
+            _cleanup_sandbox_instance
+            trap - EXIT
+            return 1
+            ;;
     esac
+    # Keep ULPM keys, consent records and configuration out of reach even
+    # when the host home is shared with the application.
+    if [[ "$home_mode" != "isolated" && -e "$HOME/.config/ulpm" ]]; then
+        bwrap_args+=(--tmpfs "$HOME/.config/ulpm")
+    fi
 
-    case "$dl_mode" in
-        read-write|rw) bwrap_args+=(--bind "$dl_host_dir" "$dl_host_dir") ;;
-        read|ro)       bwrap_args+=(--ro-bind "$dl_host_dir" "$dl_host_dir") ;;
-    esac
+    if [[ -n "$dl_host_dir" ]]; then
+        case "$dl_mode" in
+            read-write) bwrap_args+=(--bind "$dl_host_dir" "$dl_host_dir") ;;
+            read)       bwrap_args+=(--ro-bind "$dl_host_dir" "$dl_host_dir") ;;
+            none)       ;;
+            *)
+                error "Unknown Downloads filesystem mode: $dl_mode"
+                _cleanup_sandbox_instance
+                trap - EXIT
+                return 1
+                ;;
+        esac
+    fi
 
     local custom_fs_entries
-    custom_fs_entries="$(jq -r '.permissions.filesystem.custom[]? | "\(.path)\t\(.mode)"' <<< "$effective_json" 2>/dev/null || true)"
+    custom_fs_entries="$(jq -r '.filesystem.custom[]? | "\(.path)\t\(.mode)"' <<< "$granted_json" 2>/dev/null || true)"
     if [[ -n "$custom_fs_entries" ]]; then
-        local c_path c_mode
+        local c_path c_mode real_c rc=0
         while IFS=$'\t' read -r c_path c_mode; do
-            if [[ -n "$c_path" && -e "$c_path" ]] && _ulpm_valid_bind_dest "$c_path"; then
-                local real_c
-                real_c="$(realpath -e -- "$c_path" 2>/dev/null || true)"
-                if [[ -n "$real_c" ]]; then
-                    if [[ "$c_mode" == "ro" || "$c_mode" == "read" ]]; then
-                        bwrap_args+=(--ro-bind "$real_c" "$c_path")
-                    else
-                        bwrap_args+=(--bind "$real_c" "$c_path")
-                    fi
-                fi
+            [[ -n "$c_path" ]] || continue
+            real_c="$(_ulpm_resolve_bind_source "$c_path")" || rc=$?
+            if (( rc == 2 )); then
+                error "Refusing sensitive custom bind source: $c_path"
+                _cleanup_sandbox_instance
+                trap - EXIT
+                return 1
+            elif (( rc != 0 )); then
+                warn "Custom bind source does not exist: $c_path"
+                continue
             fi
+            case "$c_mode" in
+                read)       bwrap_args+=(--ro-bind "$real_c" "$c_path") ;;
+                read-write) bwrap_args+=(--bind "$real_c" "$c_path") ;;
+                *)
+                    error "Unknown custom bind mode '$c_mode' for '$c_path'"
+                    _cleanup_sandbox_instance
+                    trap - EXIT
+                    return 1
+                    ;;
+            esac
         done <<< "$custom_fs_entries"
     fi
 
@@ -1158,7 +1321,6 @@ EOF
     [[ "$dev_kvm" == "true" ]] && bwrap_args+=(--dev-bind-try /dev/kvm /dev/kvm)
 
     bwrap_args+=(
-        --dev-bind-try /dev/fb0 /dev/fb0
         --ro-bind-try /run/udev /run/udev
         --ro-bind-try /usr/share/fonts /usr/share/fonts
         --ro-bind-try /usr/share/themes /usr/share/themes
@@ -1301,12 +1463,21 @@ EOF
     for b in "${custom_binds[@]}"; do
         local h_dir="${b%%:*}"
         local d_dir="${b#*:}"
-        if [[ -e "$h_dir" ]]; then
-            local real_custom_h
-            real_custom_h="$(realpath -e -- "$h_dir" 2>/dev/null || true)"
-            if [[ -n "$real_custom_h" ]] && _ulpm_valid_bind_dest "$d_dir"; then
-                bwrap_args+=(--bind "$real_custom_h" "$d_dir")
-            fi
+        local real_custom_h rc=0
+        real_custom_h="$(_ulpm_resolve_bind_source "$h_dir")" || rc=$?
+        if (( rc == 2 )); then
+            error "Refusing sensitive host bind source: $h_dir"
+            _cleanup_sandbox_instance
+            trap - EXIT
+            return 1
+        elif (( rc != 0 )); then
+            warn "Host bind source does not exist: $h_dir"
+            continue
+        fi
+        if _ulpm_valid_bind_dest "$d_dir"; then
+            bwrap_args+=(--bind "$real_custom_h" "$d_dir")
+        else
+            warn "Skipping unsafe bind destination: $d_dir"
         fi
     done
 

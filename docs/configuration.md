@@ -15,6 +15,7 @@ ULPM follows the XDG Base Directory specification and keeps all mutable state in
 | Private keys | `~/.config/ulpm/keys` | `ULPM_KEYS_DIR` |
 | Trusted keys | `~/.config/ulpm/trusted_keys` | — |
 | Overrides | `~/.config/ulpm/overrides` | `ULPM_OVERRIDES_DIR` |
+| Permission consents | `~/.config/ulpm/consents` | `ULPM_CONSENTS_DIR` |
 | Repositories | `~/.config/ulpm/repos` | — |
 | Secrets/config | `~/.config/ulpm/ulpm.conf` | `ULPM_CONFIG_FILE` |
 | Cache root | `~/.cache/ulpm` | `ULPM_CACHE_HOME` or `XDG_CACHE_HOME` |
@@ -201,6 +202,16 @@ The file is merged over the package manifest with a recursive JSON merge. Only o
 }
 ```
 
+## Permission consent
+
+```text
+~/.config/ulpm/consents/<app_id>.json
+```
+
+A consent record stores the requested permission set, its hash, the publisher fingerprint and the granted set. It is written after an interactive install prompt, a first-run prompt, or an explicit `ulpm permissions grant`. The directory is `0700` and records are `0600`, written atomically.
+
+Changing the publisher or widening the requested permissions invalidates the record: the next interactive run asks again, and a non-interactive run gets least privilege. Revoke with `ulpm permissions revoke <app>`.
+
 ## Environment variables
 
 ### Paths and state
@@ -285,7 +296,8 @@ The cache also contains:
 | Path | Mode |
 | :--- | :--- |
 | `keys/`, `trusted_keys/`, `wal/` | `0700` |
-| `*.priv`, `installed.db`, repo config, `ulpm.conf` | `0600` |
+| `consents/` | `0700` |
+| `*.priv`, `installed.db`, repo config, `ulpm.conf`, consent records | `0600` |
 | Installed LPK, public keys, index/signature | `0644` |
 
 ULPM refuses symlinked database files, installed package files, app directories and key paths in security-sensitive operations.
