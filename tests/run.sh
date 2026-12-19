@@ -35,6 +35,11 @@ source "$ULPM_LIB_DIR/crypto.sh"
 source "$ULPM_LIB_DIR/sandbox.sh"
 # shellcheck source=lib/manage.sh
 source "$ULPM_LIB_DIR/manage.sh"
+# shellcheck source=lib/deps.sh
+source "$ULPM_LIB_DIR/deps.sh"
+# shellcheck source=lib/transaction.sh
+source "$ULPM_LIB_DIR/transaction.sh"
+
 
 TESTS=0
 FAILURES=0
@@ -82,6 +87,77 @@ assert_false "refuse unsandboxed execution by default" \
     env ULPM_UNSAFE_NO_SANDBOX=0 bash -c "source '$ULPM_LIB_DIR/utils.sh'; source '$ULPM_LIB_DIR/sandbox.sh'; _ulpm_refuse_unsandboxed test >/dev/null 2>&1"
 assert_true "allow explicit unsafe override" \
     env ULPM_UNSAFE_NO_SANDBOX=1 bash -c "source '$ULPM_LIB_DIR/utils.sh'; source '$ULPM_LIB_DIR/sandbox.sh'; _ulpm_refuse_unsandboxed test >/dev/null 2>&1"
+
+# Dependency plans: constraints are intersected and the plan is typed
+write_test_repo() {
+    local repo="$1" packages="$2"
+    mkdir -p "$ULPM_CACHE_HOME/repos/$repo" "$ULPM_CONFIG_HOME/repos"
+    jq -n --arg repo "$repo" --argjson packages "$packages" \
+        '{repo:$repo, packages:$packages}' > "$ULPM_CACHE_HOME/repos/$repo/index.json"
+    printf 'https://invalid.example/%s\n' "$repo" > "$ULPM_CACHE_HOME/repos/$repo/base-url"
+    : > "$ULPM_CONFIG_HOME/repos/$repo.pub"
+    printf '{"enabled":true}\n' > "$ULPM_CONFIG_HOME/repos/$repo.json"
+}
+
+_plan_versions() {
+    _deps_resolve_plan "$@" 2>/dev/null | jq -r '"\(.id)=\(.version)"' | sort | tr '\n' ' '
+}
+
+write_test_repo t1 '[
+ {"id":"app1","name":"app1","version":"1.0.0","arch":"all","file":"app1.lpk","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dependencies":["lib1<=1.0.0"]},
+ {"id":"lib1","name":"lib1","version":"1.0.0","arch":"all","file":"lib1-1.lpk","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+ {"id":"lib1","name":"lib1","version":"2.0.0","arch":"all","file":"lib1-2.lpk","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+]'
+assert_eq "dependency <= is not upgraded to the newest version" \
+    "app1=1.0.0 lib1=1.0.0 " "$(_plan_versions app1)"
+
+PLAN_ENTRY="$(_deps_resolve_plan app1 | head -n 1)"
+assert_eq "plan entry is typed" \
+    "arch constraint file id name repo sha256 version" \
+    "$(jq -r 'keys | sort | join(" ")' <<< "$PLAN_ENTRY")"
+assert_eq "plan entry records the selected repository" "t1" "$(jq -r '.repo' <<< "$PLAN_ENTRY")"
+assert_eq "plan entry records the constraint" "<=1.0.0" "$(jq -r '.constraint' <<< "$PLAN_ENTRY")"
+
+write_test_repo t2 '[
+ {"id":"app2","name":"app2","version":"1.0.0","arch":"all","file":"app2.lpk","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dependencies":["lib2=1.4.2"]},
+ {"id":"lib2","name":"lib2","version":"1.4.2","arch":"all","file":"lib2-142.lpk","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+ {"id":"lib2","name":"lib2","version":"1.5.0","arch":"all","file":"lib2-150.lpk","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+]'
+assert_eq "exact dependency pin is honoured" "app2=1.0.0 lib2=1.4.2 " "$(_plan_versions app2)"
+
+write_test_repo t3 '[
+ {"id":"app3","name":"app3","version":"1.0.0","arch":"all","file":"app3.lpk","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dependencies":["lib3>=1.0.0","lib3<=1.5.0"]},
+ {"id":"lib3","name":"lib3","version":"1.2.0","arch":"all","file":"lib3-12.lpk","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+ {"id":"lib3","name":"lib3","version":"2.0.0","arch":"all","file":"lib3-20.lpk","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+]'
+assert_eq "two constraints on one id are intersected" "app3=1.0.0 lib3=1.2.0 " "$(_plan_versions app3)"
+
+write_test_repo t4 '[
+ {"id":"app4","name":"app4","version":"1.0.0","arch":"all","file":"app4.lpk","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dependencies":["lib4>=2.0.0","lib4<=1.5.0"]},
+ {"id":"lib4","name":"lib4","version":"1.0.0","arch":"all","file":"lib4-10.lpk","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+ {"id":"lib4","name":"lib4","version":"2.5.0","arch":"all","file":"lib4-25.lpk","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+]'
+_plan_out=""; _plan_rc=0
+_plan_out="$(_deps_resolve_plan app4 2>&1)" || _plan_rc=$?
+assert_eq "unsatisfiable intersection fails during resolution" "1" "$_plan_rc"
+case "$_plan_out" in
+    *"No compatible version of 'lib4'"*) pass "unsatisfiable intersection reports a clear diagnostic" ;;
+    *) fail "unsatisfiable intersection reports a clear diagnostic (got: $_plan_out)" ;;
+esac
+
+write_test_repo alpha '[
+ {"id":"app5","name":"app5","version":"1.0.0","arch":"all","file":"app5.lpk","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dependencies":["ext5"]}
+]'
+write_test_repo beta '[
+ {"id":"ext5","name":"ext5","version":"1.0.0","arch":"all","file":"ext5.lpk","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+]'
+_plan_out=""; _plan_rc=0
+_plan_out="$(_deps_resolve_plan --repo alpha app5 2>&1)" || _plan_rc=$?
+assert_eq "--repo constrains the whole dependency chain" "1" "$_plan_rc"
+case "$_plan_out" in
+    *alpha*) pass "--repo failure names the constrained repository" ;;
+    *) fail "--repo failure names the constrained repository (got: $_plan_out)" ;;
+esac
 
 # Cryptography, trailer and publisher fingerprint
 if ! command -v openssl >/dev/null 2>&1; then
@@ -190,7 +266,42 @@ if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&
         assert_eq "e2e store rotated fingerprint in database" "$E2E_FP2" \
             "$(cut -d'|' -f6 "$ULPM_DB")"
 
-        if PROOT_TMP_DIR="$E2E_DIR" "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P1" \
+        # Transaction fidelity: commit the planned entry, never re-select.
+        TXN_DIR="$E2E_DIR/txn-plan"
+        TXN_PKGS="$TXN_DIR/pkgs"
+        TXN_CACHE="$TXN_DIR/cache"
+        TXN_LOG="$TXN_DIR/installed.log"
+        mkdir -p "$TXN_PKGS" "$TXN_CACHE/repos/r" "$TXN_DIR/apps" "$TXN_DIR/data" "$TXN_DIR/state"
+        printf 'lib9-1.0.0\n' > "$TXN_PKGS/lib9.lpk"
+        printf 'file://%s\n' "$TXN_PKGS" > "$TXN_CACHE/repos/r/base-url"
+        TXN_HASH="$(sha256sum "$TXN_PKGS/lib9.lpk" | awk '{print $1}')"
+        TXN_OK=0
+        (
+            export ULPM_DB="$TXN_DIR/installed.db"
+            export ULPM_APPS_DIR="$TXN_DIR/apps"
+            export ULPM_LOCK="$TXN_DIR/installed.db.lock"
+            export ULPM_LOCK_FILE="$ULPM_LOCK"
+            export ULPM_CACHE_HOME="$TXN_DIR/cache"
+            export ULPM_DATA_HOME="$TXN_DIR/data"
+            export ULPM_STATE_HOME="$TXN_DIR/state"
+            export XDG_DATA_HOME="$TXN_DIR/data"
+            export TXN_CACHE TXN_PKGS TXN_LOG TXN_HASH
+            _repo_cache() { printf '%s/%s\n' "$TXN_CACHE/repos" "$1"; }
+            _deps_resolve_plan() {
+                jq -cn --arg h "$TXN_HASH" \
+                    '{id:"lib9",name:"lib9",version:"1.0.0",arch:"all",repo:"r",file:"lib9.lpk",sha256:$h,constraint:"*"}'
+            }
+            _repo_fetch() { cp -- "${1#file://}" "$2"; }
+            check_package_signature() { return 0; }
+            read_package_manifest() { printf '{"id":"lib9","version":"1.0.0"}\n'; }
+            cmd_install() { cat -- "$1" >> "$TXN_LOG"; }
+            cmd_repo() { return 0; }
+            ULPM_SKIP_REPO_REFRESH=1 cmd_transaction install app9 >/dev/null 2>&1
+        ) && TXN_OK=1
+        assert_eq "e2e transaction completes with the planned package" "1" "$TXN_OK"
+        assert_eq "e2e transaction commits the planned version" "lib9-1.0.0" "$(cat "$TXN_LOG" 2>/dev/null || true)"
+
+        if PROOT_TMP_DIR="$E2E_DIR" bash "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P1" \
             > "$E2E_DIR/failclosed.out" 2>&1; then
             fail "e2e refuse unsandboxed execution"
         else
@@ -202,7 +313,7 @@ if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&
             fail "e2e print fail-closed diagnostic"
         fi
 
-        if PROOT_TMP_DIR="$E2E_DIR" ULPM_UNSAFE_NO_SANDBOX=1 "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P1" \
+        if PROOT_TMP_DIR="$E2E_DIR" ULPM_UNSAFE_NO_SANDBOX=1 bash "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P1" \
             > "$E2E_DIR/unsafe.out" 2>&1; then
             pass "e2e honor explicit unsafe override"
         else
