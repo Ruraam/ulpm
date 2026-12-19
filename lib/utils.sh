@@ -491,6 +491,19 @@ manifest_reset_overrides() {
 # Database & Locking Mechanisms
 # ------------------------------------------------------------------------------
 
+_db_app_id_exists() {
+    local db_file="${1:-}" app_id="${2:-}"
+    [[ -n "$app_id" && -f "$db_file" && ! -L "$db_file" ]] || return 1
+    awk -F'|' -v id="$app_id" '$1 == id { found = 1 } END { exit !found }' "$db_file"
+}
+
+_db_get_publisher_by_id() {
+    local db_file="${1:-}" app_id="${2:-}" fp
+    [[ -n "$app_id" && -f "$db_file" && ! -L "$db_file" ]] || return 1
+    fp="$(awk -F'|' -v id="$app_id" '$1 == id { print $6; found = 1; exit } END { if (!found) exit 1 }' "$db_file")" || return 1
+    printf '%s\n' "$fp"
+}
+
 db_remove_entry() {
     local id="${1:-}" name="${2:-}" tmp db_dir
     [[ -n "$id" && -n "$name" ]] || {

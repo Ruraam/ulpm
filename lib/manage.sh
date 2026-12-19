@@ -748,8 +748,13 @@ cmd_install() {
     local db_file="${ULPM_DB:-${ULPM_DATA_HOME:-$HOME/.local/share/ulpm}/installed.db}"
     local old_publisher_fp="" new_publisher_fp=""
     new_publisher_fp="$(package_publisher_fingerprint "$tmp_lpk" 2>/dev/null || true)"
-    if [[ -f "$db_file" ]]; then
-        old_publisher_fp="$(_db_get_publisher_fingerprint "$db_file" "$app_id" "$app_name" 2>/dev/null || true)"
+    if _db_app_id_exists "$db_file" "$app_id"; then
+        old_publisher_fp="$(_db_get_publisher_by_id "$db_file" "$app_id" 2>/dev/null || true)"
+        if [[ -z "$old_publisher_fp" ]]; then
+            _manage_cleanup_install "$tmp_lpk" ""
+            error "Application ID '$app_id' is already installed without a pinned publisher; reinstall it before accepting another package."
+            return 1
+        fi
     fi
     if ! _manage_check_publisher_pin "$old_publisher_fp" "$new_publisher_fp" "$app_name"; then
         _manage_cleanup_install "$tmp_lpk" ""
@@ -1018,7 +1023,7 @@ cmd_rollback() {
 
     local roll_publisher_fp="" current_publisher_fp=""
     roll_publisher_fp="$(package_publisher_fingerprint "$roll_pkg" 2>/dev/null || true)"
-    current_publisher_fp="$(_db_get_publisher_fingerprint "$db_file" "$app_id" "$app_name" 2>/dev/null || true)"
+    current_publisher_fp="$(_db_get_publisher_by_id "$db_file" "$app_id" 2>/dev/null || true)"
     if ! _manage_check_publisher_pin "$current_publisher_fp" "$roll_publisher_fp" "$roll_name"; then
         release_lock
         return 1

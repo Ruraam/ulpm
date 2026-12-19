@@ -386,6 +386,26 @@ printf '%s\n' 'io.lpk.legacy|legacy|0.9.0|1700000000|local' > "$TEST_TMP/legacy.
 assert_false "legacy 5-field entry has no fingerprint" \
     _db_get_publisher_fingerprint "$TEST_TMP/legacy.db" 'io.lpk.legacy' 'legacy'
 
+# app_id / publisher identity binding
+IDENTITY_DB="$TEST_TMP/identity.db"
+printf '%s\n' 'io.lpk.identity|identity|1.0.0|1700000000|local|fp-owner' > "$IDENTITY_DB"
+_identity_test_rc() {
+    local rc=0
+    _ulpm_run_identity_check "$@" >/dev/null 2>&1 || rc=$?
+    printf '%s\n' "$rc"
+}
+assert_eq "matching app_id and publisher is accepted" "0" \
+    "$(_identity_test_rc "$IDENTITY_DB" io.lpk.identity fp-owner)"
+assert_eq "different publisher for an installed app_id is refused" "2" \
+    "$(_identity_test_rc "$IDENTITY_DB" io.lpk.identity fp-other)"
+assert_eq "unsigned package for an installed app_id is refused" "2" \
+    "$(_identity_test_rc "$IDENTITY_DB" io.lpk.identity '')"
+assert_eq "unknown app_id is treated as not installed" "1" \
+    "$(_identity_test_rc "$IDENTITY_DB" io.lpk.unknown fp-owner)"
+printf '%s\n' 'io.lpk.legacy-id|legacy|1.0.0|1700000000|local' > "$TEST_TMP/identity-legacy.db"
+assert_eq "legacy app without a pinned publisher is refused" "2" \
+    "$(_identity_test_rc "$TEST_TMP/identity-legacy.db" io.lpk.legacy-id fp-owner)"
+
 # End-to-end install: publisher pinning across an upgrade
 if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&1; then
     E2E_DIR="$TEST_TMP/e2e"
@@ -519,6 +539,60 @@ EOF
         assert_false "e2e no unconsented media bind" grep -Fq -- '--bind-try /media' "$CONSENT_LOG2"
         assert_false "e2e no unconsented system dbus bind" grep -Fq -- '--bind-try /run/dbus/system_bus_socket' "$CONSENT_LOG2"
         assert_false "e2e no unconsented shared shm" grep -Fq -- '--dev-bind /dev/shm' "$CONSENT_LOG2"
+
+        # app_id is bound to its first publisher, including direct-run.
+        _identity_lpk() {
+            local id="$1" ver="$2" out="$3" signer="$4"
+            local stage="$E2E_DIR/stage-identity-${id}-${ver}"
+            mkdir -p "$stage/meta" "$stage/bin"
+            printf '#!/bin/sh\nexit 0\n' > "$stage/bin/demo"
+            chmod 755 "$stage/bin/demo"
+            jq -n --arg id "$id" --arg name "${id##*.}" --arg ver "$ver" \
+                '{id:$id,name:$name,version:$ver,arch:"all",exec:"bin/demo"}' \
+                > "$stage/meta/manifest.json"
+            rm -f "$out"
+            mksquashfs "$stage" "$out" -noappend -quiet >/dev/null
+            cmd_sign "$out" "$ULPM_KEYS_DIR/${signer}.priv" >/dev/null 2>&1
+        }
+        ID_A="$E2E_DIR/identity-a.lpk"
+        ID_B="$E2E_DIR/identity-b.lpk"
+        ID_C="$E2E_DIR/identity-c.lpk"
+        _identity_lpk io.lpk.identity-e2e 1.0.0 "$ID_A" e2e-k1
+        _identity_lpk io.lpk.identity-e2e 2.0.0 "$ID_B" e2e-k2
+        _identity_lpk io.lpk.ephemeral-e2e 1.0.0 "$ID_C" e2e-k2
+
+        assert_true "e2e install first publisher for an app_id" cmd_install "$ID_A"
+        ID_INSTALL_OUT=""; ID_INSTALL_RC=0
+        ID_INSTALL_OUT="$(cmd_install "$ID_B" 2>&1)" || ID_INSTALL_RC=$?
+        assert_eq "e2e install refuses a second publisher for the same app_id" "1" "$ID_INSTALL_RC"
+        case "$ID_INSTALL_OUT" in
+            *"Publisher key mismatch"*) pass "e2e install explains the publisher conflict" ;;
+            *) fail "e2e install explains the publisher conflict (got: ${ID_INSTALL_OUT//$'\n'/ })" ;;
+        esac
+
+        ID_RUN_OUT=""; ID_RUN_RC=0
+        ID_RUN_OUT="$(lpk_run_isolated --no-gui "$ID_B" 2>&1)" || ID_RUN_RC=$?
+        assert_eq "e2e direct-run refuses a second publisher for the same app_id" "1" "$ID_RUN_RC"
+        case "$ID_RUN_OUT" in
+            *"installed publisher"*) pass "e2e direct-run explains the publisher conflict" ;;
+            *) fail "e2e direct-run explains the publisher conflict (got: ${ID_RUN_OUT//$'\n'/ })" ;;
+        esac
+
+        ID_A_LOG="$E2E_DIR/bwrap-identity-owner.args"
+        _run_fake_sandbox "$ID_A_LOG" "$ID_A" --no-gui || true
+        assert_true "e2e direct-run with matching publisher uses app data" \
+            grep -Fq -- "$HOME/.var/app/io.lpk.identity-e2e/home" "$ID_A_LOG"
+
+        EPH_RUNTIME="$E2E_DIR/runtime"
+        mkdir -p "$EPH_RUNTIME"
+        ID_C_LOG="$E2E_DIR/bwrap-identity-ephemeral.args"
+        XDG_RUNTIME_DIR="$EPH_RUNTIME" _run_fake_sandbox "$ID_C_LOG" "$ID_C" --no-gui || true
+        assert_true "e2e uninstalled app_id uses ephemeral data" \
+            grep -Fq -- "ulpm-ephemeral-io.lpk.ephemeral-e2e" "$ID_C_LOG"
+        assert_false "e2e ephemeral data is not the installed app directory" \
+            grep -Fq -- "$HOME/.var/app/io.lpk.ephemeral-e2e" "$ID_C_LOG"
+        assert_eq "e2e ephemeral data is cleaned up after run" "" \
+            "$(find "$EPH_RUNTIME" -maxdepth 1 -name 'ulpm-ephemeral-*' -print 2>/dev/null)"
 
         if PROOT_TMP_DIR="$E2E_DIR" bash "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P1" \
             > "$E2E_DIR/failclosed.out" 2>&1; then
