@@ -4,6 +4,15 @@
 # ULPM v6.1.0 — Session rootfs aware (absolute exec + launch.sh detection)
 # ==============================================================================
 
+_ulpm_pack_permissions() {
+    local profile="${1:-}" perms
+    perms="$(_ulpm_permissions_minimal)" || return 1
+    if [[ -n "$profile" ]]; then
+        perms="$(_ulpm_permissions_with_profile "$perms" "$profile")" || return 1
+    fi
+    printf '%s\n' "$perms"
+}
+
 validate_manifest() {
     local manifest="${1:-}"
     local max_version="${ULPM_FORMAT_VERSION:-5}"
@@ -413,6 +422,7 @@ cmd_pack() {
     local no_scan=false
     local shared_runtime=false
     local runtime_ref=""
+    local compat_profile=""
     local dependencies_json='[]'
     [[ "${ULPM_NO_SCAN:-0}" == "1" ]] && no_scan=true
 
@@ -426,6 +436,15 @@ cmd_pack() {
             --shared)
                 shared_runtime=true
                 shift
+                ;;
+            --compat)
+                if [[ -n "${2:-}" ]]; then
+                    compat_profile="$2"
+                    shift 2
+                else
+                    error "--compat requires a profile name (desktop-compat, gaming)."
+                    return 1
+                fi
                 ;;
             --runtime)
                 if [[ -n "${2:-}" ]]; then
@@ -472,7 +491,7 @@ cmd_pack() {
     local ver="${4:-1.0.0}"
 
     [[ -n "$src" ]] || {
-        error "Usage: ulpm pack [--no-scan] [--shared] [--runtime <id>] [--dependency <id>] <source> [name] [out.lpk] [version]"
+        error "Usage: ulpm pack [--no-scan] [--shared] [--runtime <id>] [--compat <profile>] [--dependency <id>] <source> [name] [out.lpk] [version]"
         return 1
     }
     [[ -e "$src" ]] || {
@@ -527,6 +546,18 @@ cmd_pack() {
                 "$manifest_path" > "$merged_manifest" || { rm -f -- "$merged_manifest"; _cleanup_pack_stage; return 1; }
             cat -- "$merged_manifest" > "$manifest_path" || { rm -f -- "$merged_manifest"; _cleanup_pack_stage; return 1; }
             rm -f -- "$merged_manifest"
+        fi
+
+        if [[ -n "$compat_profile" ]]; then
+            local compat_json merged_compat
+            compat_json="$(_ulpm_compat_profile_json "$compat_profile")" || { _cleanup_pack_stage; return 1; }
+            merged_compat="$(mktemp "$cache_base/manifest_compat.XXXXXX.json")" || { _cleanup_pack_stage; return 1; }
+            jq --arg profile "$compat_profile" --argjson prof "$compat_json" \
+                '.compat_profile = $profile
+                | .permissions = (((.permissions // {}) * $prof))' \
+                "$manifest_path" > "$merged_compat" || { rm -f -- "$merged_compat"; _cleanup_pack_stage; return 1; }
+            cat -- "$merged_compat" > "$manifest_path" || { rm -f -- "$merged_compat"; _cleanup_pack_stage; return 1; }
+            rm -f -- "$merged_compat"
         fi
         validate_manifest "$manifest_path" || { _cleanup_pack_stage; return 1; }
 
@@ -668,6 +699,9 @@ cmd_pack() {
     local pkg_type="app"
     [[ "$is_rootfs_payload" == "true" ]] && pkg_type="rootfs"
 
+    local permissions_json
+    permissions_json="$(_ulpm_pack_permissions "$compat_profile")" || { _cleanup_pack_stage; return 1; }
+
     local format_version="${ULPM_FORMAT_VERSION:-5}"
     jq -n \
         --argjson fv "$format_version" \
@@ -678,8 +712,10 @@ cmd_pack() {
         --arg exec "$exec_field" \
         --arg pkg_type "$pkg_type" \
         --arg runtime "$runtime_ref" \
+        --arg compat "$compat_profile" \
         --argjson shared "$shared_runtime" \
         --argjson dependencies "$dependencies_json" \
+        --argjson perms "$permissions_json" \
         '{
             format_version: $fv,
             id: $id,
@@ -690,32 +726,10 @@ cmd_pack() {
             exec: $exec,
             launch: { mode: "auto" },
             runtime: (if $runtime != "" then $runtime else null end),
+            compat_profile: (if $compat != "" then $compat else null end),
             dependencies: $dependencies,
             shared: $shared,
-            permissions: {
-                network: true,
-                audio: true,
-                gui: true,
-                gpu: true,
-                filesystem: {
-                    home: "isolated",
-                    downloads: "read-write",
-                    custom: []
-                },
-                devices: {
-                    dri: true,
-                    input: true,
-                    hidraw: false,
-                    usb: false,
-                    kvm: false
-                },
-                dbus: {
-                    session: {
-                        talk: [],
-                        own: []
-                    }
-                }
-            }
+            permissions: $perms
         }' > "$build_stage/meta/manifest.json" || {
             error "Failed to write Schema v5 manifest."
             _cleanup_pack_stage

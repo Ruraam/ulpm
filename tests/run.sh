@@ -31,10 +31,14 @@ mkdir -p "$ULPM_DATA_HOME" "$ULPM_CONFIG_HOME" "$ULPM_CACHE_HOME" "$ULPM_STATE_H
 source "$ULPM_LIB_DIR/utils.sh"
 # shellcheck source=lib/crypto.sh
 source "$ULPM_LIB_DIR/crypto.sh"
+# shellcheck source=lib/permissions.sh
+source "$ULPM_LIB_DIR/permissions.sh"
 # shellcheck source=lib/sandbox.sh
 source "$ULPM_LIB_DIR/sandbox.sh"
 # shellcheck source=lib/manage.sh
 source "$ULPM_LIB_DIR/manage.sh"
+# shellcheck source=lib/pack.sh
+source "$ULPM_LIB_DIR/pack.sh"
 
 TESTS=0
 FAILURES=0
@@ -82,6 +86,80 @@ assert_false "refuse unsandboxed execution by default" \
     env ULPM_UNSAFE_NO_SANDBOX=0 bash -c "source '$ULPM_LIB_DIR/utils.sh'; source '$ULPM_LIB_DIR/sandbox.sh'; _ulpm_refuse_unsandboxed test >/dev/null 2>&1"
 assert_true "allow explicit unsafe override" \
     env ULPM_UNSAFE_NO_SANDBOX=1 bash -c "source '$ULPM_LIB_DIR/utils.sh'; source '$ULPM_LIB_DIR/sandbox.sh'; _ulpm_refuse_unsandboxed test >/dev/null 2>&1"
+
+# Permissions: least-privilege defaults and consent
+MIN_PERMS="$(_ulpm_permissions_minimal)"
+for key in network gpu audio gui; do
+    assert_eq "default $key is denied" "false" "$(jq -r --arg k "$key" '.[$k]' <<< "$MIN_PERMS")"
+done
+assert_eq "default home is isolated" "isolated" "$(jq -r '.filesystem.home' <<< "$MIN_PERMS")"
+assert_eq "default downloads are denied" "none" "$(jq -r '.filesystem.downloads' <<< "$MIN_PERMS")"
+assert_eq "default removable media is denied" "none" "$(jq -r '.filesystem.removable' <<< "$MIN_PERMS")"
+for key in dri input hidraw usb kvm framebuffer; do
+    assert_eq "default device $key is denied" "false" "$(jq -r --arg k "$key" '.devices[$k]' <<< "$MIN_PERMS")"
+done
+assert_eq "default system dbus is denied" "false" "$(jq -r '.dbus.system' <<< "$MIN_PERMS")"
+assert_eq "default shared memory is denied" "false" "$(jq -r '.ipc.shared_memory' <<< "$MIN_PERMS")"
+assert_eq "empty manifest normalizes to least privilege" \
+    "$(jq -S -c . <<< "$MIN_PERMS")" "$(jq -S -c . <<< "$(_ulpm_permissions_normalize '{}')")"
+assert_eq "legacy network:true remains an explicit request" "true" \
+    "$(jq -r '.network' <<< "$(_ulpm_permissions_normalize '{"network":true}')")"
+assert_eq "pack bakes least privilege by default" \
+    "$(jq -S -c . <<< "$MIN_PERMS")" "$(jq -S -c . <<< "$(_ulpm_pack_permissions)")"
+assert_eq "pack desktop-compat enables what it names" "true" \
+    "$(jq -r '.network' <<< "$(_ulpm_pack_permissions desktop-compat)")"
+assert_false "pack desktop-compat is not the silent default" \
+    bash -c "[[ '$(jq -S -c . <<< "$(_ulpm_pack_permissions)")' == '$(jq -S -c . <<< "$(_ulpm_pack_permissions desktop-compat)")' ]]"
+
+assert_eq "normalize custom ro mode to read" "read" \
+    "$(jq -r '.filesystem.custom[0].mode' <<< "$(_ulpm_permissions_normalize '{"permissions":{"filesystem":{"custom":[{"path":"/tmp/ulpm-bind","mode":"ro"}]}}}')")"
+assert_false "reject unknown custom bind mode" \
+    _ulpm_permissions_normalize '{"permissions":{"filesystem":{"custom":[{"path":"/tmp/ulpm-bind","mode":"readonly"}]}}}'
+assert_false "reject unknown home mode" \
+    _ulpm_permissions_normalize '{"permissions":{"filesystem":{"home":"wide-open"}}}'
+assert_false "reject unknown downloads mode" \
+    _ulpm_permissions_normalize '{"permissions":{"filesystem":{"downloads":"writeonly"}}}'
+
+mkdir -p "$HOME/.ssh" "$TEST_TMP/ordinary-project"
+ln -sfn "$HOME/.ssh" "$TEST_TMP/innocent-looking"
+_rc=0; _ulpm_resolve_bind_source "$HOME/.ssh" >/dev/null 2>&1 || _rc=$?
+assert_eq "refuse sensitive bind source" "2" "$_rc"
+_rc=0; _ulpm_resolve_bind_source "$TEST_TMP/innocent-looking" >/dev/null 2>&1 || _rc=$?
+assert_eq "refuse sensitive bind through symlink" "2" "$_rc"
+assert_eq "allow ordinary bind source" "$TEST_TMP/ordinary-project" \
+    "$(_ulpm_resolve_bind_source "$TEST_TMP/ordinary-project")"
+
+DL_HOME="$TEST_TMP/downloads-home"
+mkdir -p "$DL_HOME/Downloads"
+assert_eq "accept a real Downloads directory" "$DL_HOME/Downloads" \
+    "$(HOME="$DL_HOME" bash -c "source '$ULPM_LIB_DIR/utils.sh'; source '$ULPM_LIB_DIR/permissions.sh'; source '$ULPM_LIB_DIR/sandbox.sh'; resolve_host_downloads_dir")"
+rm -rf "$DL_HOME/Downloads"; : > "$DL_HOME/Downloads"
+assert_false "never fall back to the whole home when Downloads is invalid" \
+    env HOME="$DL_HOME" bash -c "source '$ULPM_LIB_DIR/utils.sh'; source '$ULPM_LIB_DIR/permissions.sh'; source '$ULPM_LIB_DIR/sandbox.sh'; resolve_host_downloads_dir >/dev/null"
+rm -f "$DL_HOME/Downloads"; mkdir -p "$DL_HOME/.ssh"; ln -s "$DL_HOME/.ssh" "$DL_HOME/Downloads"
+assert_false "refuse a Downloads symlink to a sensitive directory" \
+    env HOME="$DL_HOME" bash -c "source '$ULPM_LIB_DIR/utils.sh'; source '$ULPM_LIB_DIR/permissions.sh'; source '$ULPM_LIB_DIR/sandbox.sh'; resolve_host_downloads_dir >/dev/null"
+
+EXPO_MIN="$(_ulpm_host_exposure_args "$MIN_PERMS" | tr '\n' ' ')"
+assert_eq "least privilege only gets private /dev/shm" "--tmpfs /dev/shm " "$EXPO_MIN"
+EXPO_FULL="$(_ulpm_host_exposure_args "$(_ulpm_permissions_normalize '{"permissions":{"filesystem":{"removable":"read-write"},"dbus":{"system":true},"ipc":{"shared_memory":true},"devices":{"framebuffer":true}}}')" | tr '\n' ' ')"
+assert_eq "host exposures follow explicit grants" \
+    "--dev-bind /dev/shm /dev/shm --bind-try /media /media --bind-try /run/media /run/media --bind-try /mnt /mnt --bind-try /run/dbus/system_bus_socket /run/dbus/system_bus_socket --dev-bind-try /dev/fb0 /dev/fb0 " \
+    "$EXPO_FULL"
+
+CONSENT_REQ="$(_ulpm_permissions_normalize '{"permissions":{"network":true}}')"
+assert_true "write consent record" _ulpm_consent_write io.lpk.consent "$CONSENT_REQ" pubfp ""
+assert_eq "consent directory is private" "700" "$(stat -c '%a' "$(_ulpm_consents_dir)")"
+assert_eq "consent file is private" "600" "$(stat -c '%a' "$(_ulpm_consent_file io.lpk.consent)")"
+assert_eq "load matching consent" "$CONSENT_REQ" \
+    "$(_ulpm_consent_load io.lpk.consent "$CONSENT_REQ" pubfp)"
+assert_false "reject consent from another publisher" \
+    _ulpm_consent_load io.lpk.consent "$CONSENT_REQ" otherfp
+assert_false "reject consent after permissions widened" \
+    _ulpm_consent_load io.lpk.consent "$(_ulpm_permissions_normalize '{"permissions":{"network":true,"gpu":true}}')" pubfp
+assert_eq "non-interactive first run uses least privilege" \
+    "$(jq -S -c . <<< "$MIN_PERMS")" \
+    "$(jq -S -c . <<< "$(_ulpm_consent_resolve io.lpk.unconsented "$CONSENT_REQ" pubfp)")"
 
 # Cryptography, trailer and publisher fingerprint
 if ! command -v openssl >/dev/null 2>&1; then
@@ -190,7 +268,60 @@ if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&
         assert_eq "e2e store rotated fingerprint in database" "$E2E_FP2" \
             "$(cut -d'|' -f6 "$ULPM_DB")"
 
-        if PROOT_TMP_DIR="$E2E_DIR" "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P1" \
+        # Consent gating: requested network is not granted without a record,
+        # and the sandbox uses the granted set.
+        CONSENT_STAGE="$E2E_DIR/stage-consent"
+        CONSENT_PKG="$E2E_DIR/consent-1.0.0.lpk"
+        CONSENT_MANIFEST='{"id":"io.lpk.consent-e2e","name":"consent-e2e","version":"1.0.0","arch":"all","exec":"bin/demo","permissions":{"network":true}}'
+        mkdir -p "$CONSENT_STAGE/meta" "$CONSENT_STAGE/bin"
+        printf '#!/bin/sh\nexit 0\n' > "$CONSENT_STAGE/bin/demo"
+        chmod 755 "$CONSENT_STAGE/bin/demo"
+        printf '%s\n' "$CONSENT_MANIFEST" > "$CONSENT_STAGE/meta/manifest.json"
+        mksquashfs "$CONSENT_STAGE" "$CONSENT_PKG" -noappend -quiet >/dev/null
+        cmd_sign "$CONSENT_PKG" "$ULPM_KEYS_DIR/e2e-k1.priv" >/dev/null 2>&1
+
+        FAKE_BIN="$E2E_DIR/fakebin"
+        mkdir -p "$FAKE_BIN"
+        cat > "$FAKE_BIN/bwrap" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" > "${ULPM_FAKE_BWRAP_LOG:?}"
+exit 0
+EOF
+        chmod 755 "$FAKE_BIN/bwrap"
+
+        _run_fake_sandbox() (
+            local log="$1" pkg="$2"
+            is_proot() { return 1; }
+            can_use_fuse() { return 1; }
+            export PATH="$FAKE_BIN:$PATH"
+            export ULPM_FAKE_BWRAP_LOG="$log"
+            lpk_run_isolated --no-gui "$pkg" >/dev/null 2>&1
+        )
+
+        CONSENT_LOG1="$E2E_DIR/bwrap-no-consent.args"
+        _run_fake_sandbox "$CONSENT_LOG1" "$CONSENT_PKG" || true
+        if grep -Fxq -- '--unshare-net' "$CONSENT_LOG1"; then
+            pass "e2e unconsented network request is not granted"
+        else
+            fail "e2e unconsented network request is not granted"
+        fi
+
+        CONSENT_REQ="$(_ulpm_permissions_normalize "$CONSENT_MANIFEST")"
+        CONSENT_PUB="$(package_publisher_fingerprint "$CONSENT_PKG" 2>/dev/null || true)"
+        _ulpm_consent_write io.lpk.consent-e2e "$CONSENT_REQ" "${CONSENT_PUB:-unknown}" "" >/dev/null 2>&1
+
+        CONSENT_LOG2="$E2E_DIR/bwrap-consented.args"
+        _run_fake_sandbox "$CONSENT_LOG2" "$CONSENT_PKG" || true
+        if grep -Fxq -- '--share-net' "$CONSENT_LOG2"; then
+            pass "e2e consented network request is granted"
+        else
+            fail "e2e consented network request is granted"
+        fi
+        assert_false "e2e no unconsented media bind" grep -Fq -- '--bind-try /media' "$CONSENT_LOG2"
+        assert_false "e2e no unconsented system dbus bind" grep -Fq -- '--bind-try /run/dbus/system_bus_socket' "$CONSENT_LOG2"
+        assert_false "e2e no unconsented shared shm" grep -Fq -- '--dev-bind /dev/shm' "$CONSENT_LOG2"
+
+        if PROOT_TMP_DIR="$E2E_DIR" bash "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P1" \
             > "$E2E_DIR/failclosed.out" 2>&1; then
             fail "e2e refuse unsandboxed execution"
         else
@@ -202,7 +333,7 @@ if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&
             fail "e2e print fail-closed diagnostic"
         fi
 
-        if PROOT_TMP_DIR="$E2E_DIR" ULPM_UNSAFE_NO_SANDBOX=1 "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P1" \
+        if PROOT_TMP_DIR="$E2E_DIR" ULPM_UNSAFE_NO_SANDBOX=1 bash "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P1" \
             > "$E2E_DIR/unsafe.out" 2>&1; then
             pass "e2e honor explicit unsafe override"
         else

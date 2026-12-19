@@ -101,6 +101,7 @@ export ULPM_APPS_DIR="$ULPM_DATA_HOME/apps"
 export ULPM_RUNTIMES_DIR="$ULPM_DATA_HOME/runtimes"
 export ULPM_KEYS_DIR="$ULPM_CONFIG_HOME/keys"
 export ULPM_OVERRIDES_DIR="$ULPM_CONFIG_HOME/overrides"
+export ULPM_CONSENTS_DIR="$ULPM_CONFIG_HOME/consents"
 export ULPM_DB="$ULPM_DATA_HOME/installed.db"
 export ULPM_LOCK_FILE="$ULPM_DATA_HOME/installed.db.lock"
 export ULPM_LOCK="$ULPM_LOCK_FILE"
@@ -112,7 +113,7 @@ mkdir -p -- "$ULPM_DATA_HOME" "$ULPM_CONFIG_HOME" "$ULPM_CACHE_HOME" "$ULPM_STAT
 ( umask 077 && mkdir -p -- "$ULPM_KEYS_DIR" ) || _die 'Unable to create secure keys directory.'
 
 # Load modules in strict dependency order.
-for mod in utils crypto sandbox pack deb run stream manage repo deps transaction; do
+for mod in utils crypto permissions sandbox pack deb run stream manage repo deps transaction; do
     module="$ULPM_LIB_DIR/$mod.sh"
     if [[ ! -f "$module" && -f "$ULPM_LIB_DIR/${mod}" ]]; then
         module="$ULPM_LIB_DIR/${mod}"
@@ -156,6 +157,7 @@ Application & Package Management:
       --repo <name>                            Filter search to a specific repository
       --reinstall                              Force reinstallation if already present
       --dry-run                                Simulate installation without applying changes
+      --accept-permissions                     Grant the package's requested permissions without prompting
   remove, -r [--purge] <app_name>              Uninstall an application (--purge removes sandbox data)
   upgrade, -u [app-id]                         Upgrade tracked applications and repository packages
   update, refresh [repo]                       Update package indexes from configured repositories
@@ -168,7 +170,7 @@ Execution & Sandbox:
   run [flags] <target> [-- args...]            Run an application in a hardened Bubblewrap sandbox
   stream <url|repo> [flags] [-- args...]       Execute application ephemerally directly in RAM
   override <app> [options]                     Configure persistent permission overrides
-  permissions <app> [reset]                    Show or reset effective sandbox permissions
+  permissions [show|grant|revoke|reset] <app> Show, grant, revoke or reset consented sandbox permissions
   runtime <list|install> [runtime.lpk]         Manage shared runtime layers (ID/Ver/Arch/ABI)
 
 Packaging & Distribution:
