@@ -180,9 +180,9 @@ Sources:
 
 - `https://` or `http://` URL
 - Local `.lpk` path or `file://` URL
-- `owner/repo` or `owner/repo@tag` (selects a `.lpk` release asset for the host architecture)
+- `owner/repo` or `owner/repo@tag` (selects a `.lpk` release asset for the host architecture; a release without a matching or universal asset is an error)
 
-The package is copied to `/dev/shm` when at least 256 MiB is free, otherwise to `$XDG_RUNTIME_DIR` or the ULPM cache. It is removed on exit with `shred` when available. Sandbox flags are the same as `run`.
+The GitHub token is only attached to HTTPS GitHub hosts, and each redirect is re-evaluated: a redirect to another host drops the credential. The package is copied to `/dev/shm` when at least 256 MiB is free, otherwise to `$XDG_RUNTIME_DIR` or the ULPM cache. It is removed on exit with `shred` when available. Sandbox flags are the same as `run`.
 
 ### `override`
 
