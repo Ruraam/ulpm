@@ -97,6 +97,104 @@ _ulpm_refuse_unsandboxed() {
     return 1
 }
 
+# True when $1 resolves inside $2 (both are resolved first). Missing paths fail.
+_ulpm_realpath_within() {
+    local path="${1:-}" base="${2:-}" real base_real
+    [[ -n "$path" && -n "$base" ]] || return 1
+    real="$(realpath -e -- "$path" 2>/dev/null)" || return 1
+    base_real="$(realpath -e -- "$base" 2>/dev/null)" || return 1
+    if [[ "$base_real" == "/" ]]; then
+        [[ "$real" == /* ]]
+        return
+    fi
+    [[ "$real" == "$base_real" || "$real" == "$base_real"/* ]]
+}
+
+# Select the application payload directory, refusing any symlink at the
+# payload root that could point outside the mounted package.
+_ulpm_payload_root() {
+    local mnt_dir="${1:-}" root
+    [[ -n "$mnt_dir" && -d "$mnt_dir" ]] || {
+        error "Package mount is missing: ${mnt_dir:-<empty>}"
+        return 1
+    }
+    root="$mnt_dir/root"
+    if [[ -L "$root" ]]; then
+        error "Refusing symlinked payload root (possible escape from the package mount): $root"
+        return 1
+    fi
+    if [[ -e "$root" ]]; then
+        [[ -d "$root" ]] || {
+            error "Payload root is not a directory: $root"
+            return 1
+        }
+        _ulpm_realpath_within "$root" "$mnt_dir" || {
+            error "Payload root escapes the package mount: $root"
+            return 1
+        }
+        printf '%s\n' "$root"
+    else
+        printf '%s\n' "$mnt_dir"
+    fi
+}
+
+# Locate the manifest without following symlinks outside the package mount.
+# Returns 0 when found, 1 when absent, 2 when present but unsafe.
+_ulpm_manifest_path() {
+    local mnt_dir="${1:-}" candidate
+    [[ -n "$mnt_dir" && -d "$mnt_dir" ]] || return 1
+    for candidate in "$mnt_dir/meta/manifest.json" "$mnt_dir/lpk.json"; do
+        [[ -e "$candidate" || -L "$candidate" ]] || continue
+        if [[ -L "$candidate" ]]; then
+            error "Refusing symlinked package manifest: $candidate"
+            return 2
+        fi
+        if [[ ! -f "$candidate" ]]; then
+            error "Package manifest is not a regular file: $candidate"
+            return 2
+        fi
+        if ! _ulpm_realpath_within "$candidate" "$mnt_dir"; then
+            error "Package manifest escapes the package mount: $candidate"
+            return 2
+        fi
+        printf '%s\n' "$candidate"
+        return 0
+    done
+    return 1
+}
+
+# Copy the package to a private file, verify that copy, and return its path.
+# Callers must mount/execute this copy, never the original path.
+_ulpm_private_verified_copy() {
+    local src="${1:-}" parent="${2:-}" dest
+    [[ -n "$src" && -f "$src" ]] || {
+        error "Package not found: ${src:-<empty>}"
+        return 1
+    }
+    [[ -n "$parent" ]] || return 1
+    mkdir -p -- "$parent" || return 1
+    chmod 700 -- "$parent" 2>/dev/null || true
+    dest="$(mktemp "$parent/package.XXXXXX.lpk")" || return 1
+    if ! cat -- "$src" > "$dest"; then
+        rm -f -- "$dest"
+        error "Could not copy package for verification: $src"
+        return 1
+    fi
+    chmod 600 -- "$dest" 2>/dev/null || true
+    if ! _ulpm_check_signature "$dest"; then
+        rm -f -- "$dest"
+        return 1
+    fi
+    printf '%s\n' "$dest"
+}
+
+# Runtime ids, versions and ABI names are single path components only.
+_ulpm_valid_runtime_component() {
+    local v="${1:-}"
+    [[ -n "$v" && "$v" != "." && "$v" != ".." && "$v" != */* && "$v" != *..* ]] || return 1
+    [[ "$v" =~ ^[A-Za-z0-9_][A-Za-z0-9._+-]*$ ]]
+}
+
 session_bus_socket() {
     local run_user_dir="$1"
     local addr="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$run_user_dir/bus}"
@@ -233,7 +331,13 @@ _ulpm_check_signature() {
 
 resolve_shared_runtime() {
     local runtime_id="$1" runtime_ver="${2:-latest}" runtime_abi="${3:-default}"
-    local host_arch
+    local host_arch component
+    for component in "$runtime_id" "$runtime_ver" "$runtime_abi"; do
+        if ! _ulpm_valid_runtime_component "$component"; then
+            error "Unsafe runtime component: '$component' (expected a simple identifier)."
+            return 2
+        fi
+    done
     host_arch="$(detect_arch)"
 
     local runtimes_dir="${ULPM_RUNTIMES_DIR:-${ULPM_DATA_HOME:-$HOME/.local/share/ulpm}/runtimes}"
@@ -362,8 +466,13 @@ lpk_run_rootfs() {
     [[ "$g_input" == "true" ]] || disable_input=true
 
     local rootfs_dir="$mnt_dir"
-    if [[ -d "$mnt_dir/root" && -d "$mnt_dir/root/etc" ]]; then
+    _ulpm_payload_root "$mnt_dir" >/dev/null || return 1
+    if [[ -d "$mnt_dir/root/etc" ]]; then
         rootfs_dir="$mnt_dir/root"
+    fi
+    if ! _ulpm_realpath_within "$rootfs_dir" "$mnt_dir"; then
+        error "Root filesystem escapes the package mount: $rootfs_dir"
+        return 1
     fi
 
     # [ULPM v6.1] Normalization: inside the sandbox, the entrypoint must always
@@ -411,6 +520,10 @@ lpk_run_rootfs() {
         elif [[ -x "$rootfs_dir/bin/bash" ]]; then
             entrypoint="/bin/bash"
         fi
+    fi
+    if ! _ulpm_realpath_within "$rootfs_dir$entrypoint" "$rootfs_dir"; then
+        error "Entry point escapes the package payload: $entrypoint"
+        return 1
     fi
 
     local sanitized_args=()
@@ -708,11 +821,16 @@ lpk_run_isolated() {
         return 1
     fi
 
-    _ulpm_check_signature "$pkg_path" || return 1
-
     local instance_id="$$_${RANDOM}"
     local cache_dir="${ULPM_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/ulpm}"
-    mkdir -p -- "$cache_dir"
+    mkdir -p -- "$cache_dir" || return 1
+    local verified_pkg
+    verified_pkg="$(_ulpm_private_verified_copy "$pkg_path" "$cache_dir/verify_${instance_id}")" || {
+        error "Package verification failed: $pkg_path"
+        return 1
+    }
+    pkg_path="$verified_pkg"
+
     local mnt_dir dbus_proxy_dir dbus_pid=""
     mnt_dir="$(mktemp -d "${cache_dir}/mnt_${instance_id}.XXXXXX")"
     local is_extracted=0
@@ -734,6 +852,7 @@ lpk_run_isolated() {
             safe_unmount "$mnt_dir"
         fi
         [[ -n "${mnt_dir:-}" && -d "$mnt_dir" ]] && rm -rf "$mnt_dir"
+        [[ -n "${verified_pkg:-}" ]] && rm -rf -- "$(dirname -- "$verified_pkg")"
     }
 
     trap '_cleanup_sandbox_instance; exit 130' INT
@@ -761,13 +880,18 @@ lpk_run_isolated() {
         is_extracted=1
     fi
 
-    local manifest_file="$mnt_dir/meta/manifest.json"
-    [[ ! -f "$manifest_file" ]] && manifest_file="$mnt_dir/lpk.json"
+    local manifest_file="" manifest_rc=0
+    manifest_file="$(_ulpm_manifest_path "$mnt_dir")" || manifest_rc=$?
+    if (( manifest_rc == 2 )); then
+        _cleanup_sandbox_instance
+        trap - EXIT
+        return 1
+    fi
 
     local app_id
     app_id="app_$(basename -- "$target" .lpk)"
 
-    if [[ -f "$manifest_file" ]]; then
+    if [[ -n "$manifest_file" ]]; then
         local raw_id
         raw_id="$(jq -r '.id // .name // empty' "$manifest_file" 2>/dev/null || true)"
         if [[ -n "$raw_id" ]]; then
@@ -795,7 +919,7 @@ lpk_run_isolated() {
     local effective_json="{}"
     if declare -F manifest_resolve_effective >/dev/null 2>&1; then
         effective_json="$(manifest_resolve_effective "$manifest_file" "$app_id")"
-    elif [[ -f "$manifest_file" ]]; then
+    elif [[ -n "$manifest_file" ]]; then
         effective_json="$(cat "$manifest_file")"
     fi
 
@@ -906,8 +1030,12 @@ lpk_run_isolated() {
         return 1
     fi
 
-    local app_payload_dir="$mnt_dir"
-    [[ -d "$mnt_dir/root" ]] && app_payload_dir="$mnt_dir/root"
+    local app_payload_dir
+    app_payload_dir="$(_ulpm_payload_root "$mnt_dir")" || {
+        _cleanup_sandbox_instance
+        trap - EXIT
+        return 1
+    }
 
     # Chromium / Electron specific flags
     local extra_app_flags=()
@@ -971,6 +1099,12 @@ EOF
         error "No executable entrypoint found in package payload: $clean_exec"
         return 1
     }
+    if ! _ulpm_realpath_within "$real_exec" "$app_payload_dir"; then
+        error "Entry point escapes the package payload: $real_exec"
+        _cleanup_sandbox_instance
+        trap - EXIT
+        return 1
+    fi
 
     local sanitized_args=()
     for arg in "$@"; do
@@ -1016,11 +1150,18 @@ EOF
     fi
 
     # Shared Runtime check
-    local runtime_root=""
+    local runtime_root="" runtime_rc=0
     if [[ -n "$req_runtime" ]]; then
         if runtime_root="$(resolve_shared_runtime "$req_runtime" "latest" "$req_abi")"; then
             info "Binding shared runtime: $req_runtime ($runtime_root)"
         else
+            runtime_rc=$?
+            if (( runtime_rc == 2 )); then
+                error "Refusing unsafe runtime reference: runtime='$req_runtime' runtime_abi='$req_abi'"
+                _cleanup_sandbox_instance
+                trap - EXIT
+                return 1
+            fi
             warn "Requested runtime '$req_runtime' not installed. Falling back to host base."
         fi
     fi

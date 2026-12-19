@@ -140,6 +140,19 @@ This override prints a warning and runs without isolation. Use it only for debug
 
 Manifest permissions are requests, not grants: the user consents at install (interactive) or first run, and non-interactive runs without consent get the least-privilege defaults. Consent records live under `~/.config/ulpm/consents/`.
 
+### Package path confinement
+
+Paths taken from a package or its manifest are confined to the mounted payload:
+
+- The manifest must be a regular file inside the package mount; a symlinked manifest is refused.
+- `root` must be a real directory, not a symlink, and must resolve inside the package mount. A SquashFS containing `root -> /home/<user>` is rejected instead of exposing the host home.
+- The selected entry point must resolve inside the payload directory.
+- `runtime`, its version and `runtime_abi` are single path components. Values containing `/`, `..` or an absolute path are rejected rather than used to build a runtime path.
+
+Verification and execution use the same bytes: ULPM copies the package to a private file, verifies that copy, then mounts or extracts that copy. Substituting the original package path after verification does not change what is executed.
+
+These checks do not defend against a process running as the same user that can modify ULPM's private cache directory; that is inside the trust boundary described above.
+
 ### Rootfs mode
 
 Rootfs packages mount their image as `/` inside the sandbox, bind the app data home, a private `/tmp`, and selected host sockets/devices only when consented. The host filesystem is not visible except for explicit binds (Downloads, removable media, input, GPU, audio, system D-Bus).
