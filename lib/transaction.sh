@@ -13,85 +13,6 @@ _txn_wal_dir() {
     printf '%s/wal\n' "$base"
 }
 
-_txn_select_row() {
-    local id="$1" preferred="${2:-}" root f repo cfg key row selected='' selected_version='' candidate_version selected_repo=''
-    local raw_arch host_arch
-    root="$(_repo_cache_root)"
-    raw_arch="$(detect_arch)"
-    host_arch="$(normalize_arch_name "$raw_arch")"
-
-    shopt -s nullglob
-    local indexes=("$root"/*/index.json)
-    shopt -u nullglob
-
-    if [[ -n "$preferred" ]]; then
-        local -a ordered=() rest=()
-        for f in "${indexes[@]}"; do
-            if [[ "$(basename "$(dirname "$f")")" == "$preferred" ]]; then
-                ordered+=("$f")
-            else
-                rest+=("$f")
-            fi
-        done
-        indexes=("${ordered[@]}" "${rest[@]}")
-    fi
-
-    for f in "${indexes[@]}"; do
-        repo="$(basename "$(dirname "$f")")"
-        [[ -n "$preferred" && "$repo" != "$preferred" ]] && continue
-        cfg="$(_repo_config "$repo")"
-        key="$(_repo_key "$repo")"
-        [[ -f "$cfg" && -f "$key" && "$(jq -r '.enabled // true' "$cfg" 2>/dev/null)" == true ]] || continue
-        _repo_verify_index "$repo" "$f" "$(_repo_cache "$repo")/index.json.sig" "$key" >/dev/null 2>&1 || continue
-
-        row="$(jq -c --arg id "$id" --arg arch "$host_arch" '
-            .packages[] | select(
-                .id == $id and (
-                    .arch == $arch or
-                    .arch == "all" or
-                    .arch == "any" or
-                    ($arch == "amd64" and (.arch == "x86_64" or .arch == "x86-64")) or
-                    ($arch == "arm64" and (.arch == "aarch64" or .arch == "arm-64")) or
-                    ($arch == "armhf" and (.arch == "armv7l" or .arch == "armv7"))
-                )
-            )
-        ' "$f" 2>/dev/null | head -n 1)"
-        [[ -n "$row" ]] || continue
-
-        candidate_version="$(jq -r '.version' <<< "$row")"
-        if [[ -n "$preferred" ]]; then
-            selected="$row"
-            selected_version="$candidate_version"
-            selected_repo="$repo"
-            break
-        fi
-
-        local cmp=0
-        if [[ -n "$selected_version" ]]; then
-            if declare -F semver_compare >/dev/null 2>&1; then
-                semver_compare "$candidate_version" "$selected_version" || cmp=$?
-            else
-                [[ "$candidate_version" != "$selected_version" ]] && cmp=1
-            fi
-        fi
-
-        if [[ -z "$selected" ]] || (( cmp == 1 )); then
-            selected="$row"
-            selected_version="$candidate_version"
-            selected_repo="$repo"
-        fi
-    done
-
-    if [[ -n "$selected" ]]; then
-        printf '%s\t%s\n' "${selected_repo:-$preferred}" "$selected"
-        return 0
-    fi
-
-    local pref_msg=""
-    [[ -n "$preferred" ]] && pref_msg=" (preferred repository: '$preferred')"
-    error "No compatible package '$id' exists in an enabled, verified repository${pref_msg}."
-    return 1
-}
 
 _txn_restore_file() {
     local saved="$1" target="$2"
@@ -339,46 +260,21 @@ cmd_transaction() {
     shopt -u nullglob
 
     local -a plan=()
-    # shellcheck disable=SC2034
-    local -a visiting=()
-    # shellcheck disable=SC2034
-    local -a done_ids=()
+    local -a plan_cmd=(--upgrade-roots)
+    [[ -n "$preferred_repo" ]] && plan_cmd+=(--repo "$preferred_repo")
+    local plan_json
+    plan_json="$(_deps_resolve_plan "${plan_cmd[@]}" "${roots[@]}")" || {
+        rm -rf -- "$work"
+        release_lock
+        return 1
+    }
+    local plan_line
+    while IFS= read -r plan_line; do
+        [[ -n "$plan_line" ]] && plan+=("$plan_line")
+    done <<< "$plan_json"
+
     local -a TXN_IDS=() TXN_NAMES=() TXN_EXISTED=() PKG_FILES=() PKG_REPOS=() PKG_VERSIONS=()
-    local root id selected repo row name version file hash base pkg got manifest_raw manifest_id manifest_version existing_name installed_version remote_version
-
-    for root in "${roots[@]}"; do
-        installed_version="$(_deps_installed_version "$root" 2>/dev/null || true)"
-        if [[ -n "$installed_version" ]]; then
-            local root_preferred=''
-            [[ -n "$preferred_repo" && "$root" == "${roots[0]}" ]] && root_preferred="$preferred_repo"
-            selected="$(_txn_select_row "$root" "$root_preferred")" || { rm -rf -- "$work"; release_lock; return 1; }
-            repo="${selected%%$'\t'*}"
-            row="${selected#*$'\t'}"
-            remote_version="$(jq -r '.version' <<< "$row")"
-
-            local cmp_root=0
-            if declare -F semver_compare >/dev/null 2>&1; then
-                semver_compare "$remote_version" "$installed_version" || cmp_root=$?
-            else
-                [[ "$remote_version" != "$installed_version" ]] && cmp_root=1
-            fi
-
-            if (( cmp_root == 1 )); then
-                local -a kept_done=()
-                for id in "${done_ids[@]}"; do
-                    [[ "$id" == "$root" ]] || kept_done+=("$id")
-                done
-                done_ids=("${kept_done[@]}")
-                _deps_resolve_visit "$root" "$(_repo_cache_root)" "$db" plan visiting done_ids '' 1 "$root_preferred" || { rm -rf -- "$work"; release_lock; return 1; }
-            else
-                _deps_resolve_visit "$root" "$(_repo_cache_root)" "$db" plan visiting done_ids '' 0 "$root_preferred" || { rm -rf -- "$work"; release_lock; return 1; }
-            fi
-        else
-            local root_preferred=''
-            [[ -n "$preferred_repo" && "$root" == "${roots[0]}" ]] && root_preferred="$preferred_repo"
-            _deps_resolve_visit "$root" "$(_repo_cache_root)" "$db" plan visiting done_ids '' 0 "$root_preferred" || { rm -rf -- "$work"; release_lock; return 1; }
-        fi
-    done
+    local entry id repo name version file hash base pkg got manifest_raw manifest_id manifest_version existing_name constraint
 
     if (( ${#plan[@]} == 0 )); then
         info 'Nothing to install: all requested packages and dependencies are already satisfied.'
@@ -388,16 +284,14 @@ cmd_transaction() {
     fi
     info "Resolved transaction: ${#plan[@]} package(s) planned. Downloading and verifying before mutation..."
 
-    for id in "${plan[@]}"; do
-        local prefer=''
-        [[ -n "$preferred_repo" && "$id" == "${roots[0]}" ]] && prefer="$preferred_repo"
-        selected="$(_txn_select_row "$id" "$prefer")" || { rm -rf -- "$work"; release_lock; return 1; }
-        repo="${selected%%$'\t'*}"
-        row="${selected#*$'\t'}"
-        name="$(jq -r '.name' <<< "$row")"
-        version="$(jq -r '.version' <<< "$row")"
-        file="$(jq -r '.file' <<< "$row")"
-        hash="$(jq -r '.sha256' <<< "$row")"
+    for entry in "${plan[@]}"; do
+        id="$(jq -r '.id' <<< "$entry")"
+        repo="$(jq -r '.repo' <<< "$entry")"
+        name="$(jq -r '.name // .id' <<< "$entry")"
+        version="$(jq -r '.version' <<< "$entry")"
+        file="$(jq -r '.file' <<< "$entry")"
+        hash="$(jq -r '.sha256' <<< "$entry")"
+        constraint="$(jq -r '.constraint // "*"' <<< "$entry")"
         base="$(head -n 1 "$(_repo_cache "$repo")/base-url" 2>/dev/null | tr -d '\r\n' || true)"
         [[ -n "$base" ]] || {
             rm -rf -- "$work"
@@ -466,6 +360,13 @@ cmd_transaction() {
             error "Signed package metadata does not match repository index for '$id'."
             return 1
         }
+        if [[ "$constraint" != "*" && -n "$constraint" ]] && \
+           ! _deps_constraints_satisfied "$manifest_version" "${constraint//,/ }"; then
+            rm -rf -- "$work"
+            release_lock
+            error "Signed package '$id' version $manifest_version does not satisfy the resolved constraint [$constraint]."
+            return 1
+        fi
         TXN_IDS+=("$id")
         TXN_NAMES+=("$name")
         PKG_FILES+=("$pkg")

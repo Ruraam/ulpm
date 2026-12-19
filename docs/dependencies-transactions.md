@@ -72,18 +72,26 @@ Reads verified repository indexes and prints a dependencies-first plan:
 
 ```text
 Dependency installation plan (dependencies first):
-  io.lpk.sdk
-  io.lpk.runtime
-  io.lpk.app
+  io.lpk.sdk 2.4.1 (arm64) from main [>=2.0]
+  io.lpk.runtime 3.1.0 (all) from main [>=3.0,<=3.2]
+  io.lpk.app 1.0.0 (all) from main [*]
+```
+
+Each plan entry is typed and immutable:
+
+```text
+(id, version, arch, repo, file, sha256, constraint)
 ```
 
 Resolution behavior:
 
-- Installed packages that satisfy the requirement are skipped.
-- The newest compatible version is selected from enabled repositories.
+- Installed packages that satisfy every accumulated constraint are skipped.
+- Every version constraint on the same ID is intersected; the newest version satisfying all of them is selected.
+- An unsatisfiable intersection fails during resolution with a diagnostic listing the constraints, before anything is downloaded.
 - Architecture must match the host or be `all`/`any`.
 - A dependency cycle is reported and aborts resolution.
 - Dependencies are ordered before their dependents.
+- `--repo <name>` restricts the first root and its whole dependency chain to that repository. A dependency available only elsewhere is an error, not a silent fallback.
 
 `deps resolve` is a planning command. Use `transaction install` or `repo install` to apply it.
 
@@ -102,9 +110,9 @@ ulpm transaction install io.lpk.firefox io.lpk.vlc io.lpk.codecs
 ### Phases
 
 1. **Refresh**: update repository indexes unless `ULPM_SKIP_REPO_REFRESH=1`.
-2. **Resolve**: build the complete dependencies-first plan and detect cycles.
-3. **Download**: fetch every package into a transaction workspace.
-4. **Verify**: check SHA-256, signature/trust, manifest ID and version against the index, and installation-name collisions.
+2. **Resolve**: build the complete dependencies-first plan (typed entries with version, repository, file, SHA-256 and intersected constraints) and detect cycles.
+3. **Download**: fetch every package named by the plan into a transaction workspace.
+4. **Verify**: check SHA-256, signature/trust, manifest ID and version against the plan entry (and its constraint), plus installation-name collisions. The index is not consulted again to re-select a package.
 5. **Snapshot**: copy the current database, affected app directories, icons, launchers and history state.
 6. **Journal**: write a durable WAL entry.
 7. **Commit**: install each package in order with `ULPM_TRANSACTION_ACTIVE=1`.

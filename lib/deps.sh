@@ -209,87 +209,72 @@ cmd_deps() {
     esac
 }
 
-_deps_resolve_repo_plan() {
-    local target="$1"
-    local root="${ULPM_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/ulpm}/repos"
-    local db="${ULPM_DB:-${ULPM_DATA_HOME:-$HOME/.local/share/ulpm}/installed.db}"
-    check_dependencies jq || return 1
-    [[ -d "$root" ]] || {
-        error "No repository indexes cached; run 'ulpm repo update' first."
-        return 1
-    }
-
-    local -a plan=()
-    # shellcheck disable=SC2034
-    local -a visiting=() done_ids=()
-    _deps_resolve_visit "$target" "$root" "$db" plan visiting done_ids '' || return 1
-    printf 'Dependency installation plan (dependencies first):\n'
-    local id
-    for id in "${plan[@]}"; do
-        printf '  %s\n' "$id"
-    done
+_deps_join_constraints() {
+    local raw="${1:-}"
+    raw="${raw# }"; raw="${raw% }"
+    if [[ -z "$raw" ]]; then
+        printf '*\n'
+    else
+        printf '%s\n' "${raw// /,}"
+    fi
 }
 
-_deps_resolve_visit() {
-    local id="$1" root="$2" db="$3" plan_name="$4" visiting_name="$5" done_name="$6" requirement="${7:-}" force="${8:-0}" preferred_repo="${9:-}"
-    local -n __ulpm_plan_ref="$plan_name" __ulpm_visiting_ref="$visiting_name" __ulpm_done_ref="$done_name"
-    local x f selected='' selected_version='' candidate_version repo dep dep_id dep_spec installed
-    local raw_arch host_arch
+_deps_constraints_satisfied() {
+    local version="$1" constraints="${2:-}" c split op want
+    for c in $constraints; do
+        [[ -n "$c" ]] || continue
+        split="$(_deps_split_spec "$c")"
+        op="${split%%$'\t'*}"
+        want="${split#*$'\t'}"
+        _deps_compare "$version" "$op" "$want" || return 1
+    done
+    return 0
+}
+
+_deps_add_constraint() {
+    local -n _cons_add_ref="$1"
+    local id="$2" spec="${3:-}" cur
+    [[ -n "$spec" ]] || return 0
+    cur="${_cons_add_ref[$id]:-}"
+    # shellcheck disable=SC2004
+    case " $cur " in
+        *" $spec "*) ;;
+        *) _cons_add_ref[$id]="$cur $spec" ;;
+    esac
+}
+
+_deps_repo_indexes() {
+    local root="$1" preferred="${2:-}" f repo
+    shopt -s nullglob
+    local -a files=("$root"/*/index.json)
+    shopt -u nullglob
+    for f in "${files[@]}"; do
+        repo="$(basename "$(dirname "$f")")"
+        [[ -n "$preferred" && "$repo" != "$preferred" ]] && continue
+        printf '%s\t%s\n' "$repo" "$f"
+    done | sort -t$'\t' -k1,1
+}
+
+# Print "<repo>\t<index row>" for the newest version that satisfies every
+# accumulated constraint.
+_deps_select_candidate() {
+    local id="$1" constraints="${2:-}" preferred="${3:-}" root="$4"
+    local repo f cfg key rows row version file hash best='' best_version='' best_repo=''
+    local raw_arch host_arch config_root
     raw_arch="$(detect_arch)"
     host_arch="$(normalize_arch_name "$raw_arch")"
+    config_root="${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}"
 
-    for x in "${__ulpm_done_ref[@]}"; do [[ "$x" == "$id" ]] && return 0; done
-    for x in "${__ulpm_visiting_ref[@]}"; do
-        [[ "$x" == "$id" ]] && { error "Dependency cycle detected at '$id'."; return 1; }
-    done
-
-    installed="$(_deps_installed_version "$id" 2>/dev/null || true)"
-    if [[ -n "$installed" && "$force" != 1 ]]; then
-        if [[ -n "$requirement" ]]; then
-            local split_req req_op req_version
-            split_req="$(_deps_split_spec "$requirement")"
-            req_op="${split_req%%$'\t'*}"
-            req_version="${split_req#*$'\t'}"
-            if _deps_compare "$installed" "$req_op" "$req_version"; then
-                __ulpm_done_ref+=("$id")
-                return 0
-            fi
-            force=1
-        else
-            __ulpm_done_ref+=("$id")
-            return 0
-        fi
-    fi
-
-    shopt -s nullglob
-    local -a index_files=("$root"/*/index.json)
-    shopt -u nullglob
-
-    if [[ -n "$preferred_repo" ]]; then
-        local -a preferred_files=() other_files=()
-        for f in "${index_files[@]}"; do
-            if [[ "$(basename "$(dirname "$f")")" == "$preferred_repo" ]]; then
-                preferred_files+=("$f")
-            else
-                other_files+=("$f")
-            fi
-        done
-        index_files=("${preferred_files[@]}" "${other_files[@]}")
-    fi
-
-    for f in "${index_files[@]}"; do
-        repo="$(basename "$(dirname "$f")")"
-        local key="${ULPM_CONFIG_HOME:-$HOME/.config}/ulpm/repos/$repo.pub"
-        local cfg="${ULPM_CONFIG_HOME:-$HOME/.config}/ulpm/repos/$repo.json"
-        [[ -n "$preferred_repo" && "$repo" != "$preferred_repo" ]] && continue
-        [[ -f "$key" && -f "$cfg" ]] || continue
+    while IFS=$'\t' read -r repo f; do
+        [[ -n "$f" ]] || continue
+        cfg="$config_root/repos/$repo.json"
+        key="$config_root/repos/$repo.pub"
+        [[ -f "$cfg" && -f "$key" ]] || continue
         [[ "$(jq -r '.enabled // true' "$cfg" 2>/dev/null)" == true ]] || continue
-
         if declare -F _repo_verify_index >/dev/null 2>&1; then
             _repo_verify_index "$repo" "$f" "$(dirname "$f")/index.json.sig" "$key" >/dev/null 2>&1 || continue
         fi
 
-        local rows
         rows="$(jq -c --arg id "$id" --arg arch "$host_arch" '
             .packages[] | select(
                 .id == $id and (
@@ -303,74 +288,200 @@ _deps_resolve_visit() {
             )
         ' "$f" 2>/dev/null || true)"
 
-        [[ -n "$rows" ]] || continue
-
-        local row
         while IFS= read -r row; do
             [[ -n "$row" ]] || continue
-            candidate_version="$(jq -r '.version' <<< "$row")"
-            if [[ -n "$requirement" ]]; then
-                local split_cand cand_op cand_wanted
-                split_cand="$(_deps_split_spec "$requirement")"
-                cand_op="${split_cand%%$'\t'*}"
-                cand_wanted="${split_cand#*$'\t'}"
-                _deps_compare "$candidate_version" "$cand_op" "$cand_wanted" || continue
-            fi
-
-            if [[ -n "$preferred_repo" ]]; then
-                selected="$row"
-                selected_version="$candidate_version"
-                break 2
-            fi
-
-            if [[ -z "$selected" ]] || _deps_compare "$candidate_version" '>' "$selected_version"; then
-                selected="$row"
-                selected_version="$candidate_version"
+            version="$(jq -r '.version // empty' <<< "$row")"
+            file="$(jq -r '.file // empty' <<< "$row")"
+            hash="$(jq -r '.sha256 // empty' <<< "$row")"
+            [[ -n "$version" && -n "$file" && -n "$hash" ]] || continue
+            _deps_constraints_satisfied "$version" "$constraints" || continue
+            if [[ -z "$best" ]] || _deps_compare "$version" '>' "$best_version"; then
+                best="$row"
+                best_version="$version"
+                best_repo="$repo"
             fi
         done <<< "$rows"
-    done
+    done < <(_deps_repo_indexes "$root" "$preferred")
 
-    [[ -n "$selected" ]] || {
-        error "Dependency '$id' is neither installed nor available in a verified compatible repository."
+    if [[ -z "$best" ]]; then
+        local pref_msg=""
+        [[ -n "$preferred" ]] && pref_msg=" (repository '$preferred' only)"
+        error "No compatible version of '$id' satisfies constraints [$(_deps_join_constraints "$constraints")]${pref_msg}."
         return 1
-    }
+    fi
+    printf '%s\t%s\n' "$best_repo" "$best"
+}
 
-    if [[ -n "$requirement" ]]; then
-        local sel_v split_req req_op req_version
-        sel_v="$(jq -r '.version' <<< "$selected")"
-        split_req="$(_deps_split_spec "$requirement")"
-        req_op="${split_req%%$'\t'*}"
-        req_version="${split_req#*$'\t'}"
-        _deps_compare "$sel_v" "$req_op" "$req_version" || {
-            error "Available dependency '$id' version $sel_v does not satisfy $requirement."
-            return 1
-        }
+_deps_resolve_node() {
+    local id="$1" spec="$2" preferred="$3" force="${4:-0}" root="$5"
+    local -n _cons_node="$6" _sel_node="$7" _sat_node="$8" _stack_node="$9"
+    local constraints installed selected_row selected_version repo row dep_entries dep norm dep_id dep_spec
+
+    _deps_add_constraint _cons_node "$id" "$spec"
+    constraints="${_cons_node[$id]:-}"
+
+    if [[ -n "${_stack_node[$id]:-}" ]]; then
+        error "Dependency cycle detected at '$id'."
+        return 1
     fi
 
-    __ulpm_visiting_ref+=("$id")
+    if [[ -n "${_sel_node[$id]:-}" ]]; then
+        selected_row="${_sel_node[$id]}"
+        selected_version="$(jq -r '.version' <<< "$selected_row")"
+        if _deps_constraints_satisfied "$selected_version" "$constraints"; then
+            return 0
+        fi
+        row="$(_deps_select_candidate "$id" "$constraints" "$preferred" "$root")" || return 1
+        repo="${row%%$'\t'*}"
+        row="${row#*$'\t'}"
+        # shellcheck disable=SC2004
+        _sel_node[$id]="$(jq -c --arg repo "$repo" '. + {repo:$repo}' <<< "$row")"
+    else
+        installed="$(_deps_installed_version "$id" 2>/dev/null || true)"
+        if [[ -n "${_sat_node[$id]:-}" ]]; then
+            if _deps_constraints_satisfied "${_sat_node[$id]}" "$constraints"; then
+                return 0
+            fi
+            # shellcheck disable=SC2004
+            _sat_node[$id]=""
+        fi
+        if [[ -n "$installed" && "$force" != 1 ]] && \
+           _deps_constraints_satisfied "$installed" "$constraints"; then
+            # shellcheck disable=SC2004
+            _sat_node[$id]="$installed"
+            return 0
+        fi
+        row="$(_deps_select_candidate "$id" "$constraints" "$preferred" "$root")" || return 1
+        repo="${row%%$'\t'*}"
+        row="${row#*$'\t'}"
+        # shellcheck disable=SC2004
+        _sel_node[$id]="$(jq -c --arg repo "$repo" '. + {repo:$repo}' <<< "$row")"
+    fi
 
-    local dep_entries
-    dep_entries="$(jq -c '.dependencies[]? | select(. != null)' <<< "$selected" 2>/dev/null || true)"
+    selected_row="${_sel_node[$id]}"
+    # shellcheck disable=SC2004
+    _stack_node[$id]=1
+    dep_entries="$(jq -c '.dependencies[]? | select(. != null)' <<< "$selected_row" 2>/dev/null || true)"
     if [[ -n "$dep_entries" ]]; then
         while IFS= read -r dep; do
             [[ -n "$dep" ]] || continue
-            local norm_dep
-            norm_dep="$(_deps_normalize_item "$dep")" || {
+            norm="$(_deps_normalize_item "$dep")" || {
                 error "Invalid dependency metadata for '$id'."
                 return 1
             }
-            dep_id="${norm_dep%%$'\t'*}"
-            dep_spec="${norm_dep#*$'\t'}"
-            _deps_resolve_visit "$dep_id" "$root" "$db" "$plan_name" "$visiting_name" "$done_name" "$dep_spec" || return 1
+            dep_id="${norm%%$'\t'*}"
+            dep_spec="${norm#*$'\t'}"
+            _deps_resolve_node "$dep_id" "$dep_spec" "$preferred" 0 "$root" \
+                "$6" "$7" "$8" "$9" || return 1
         done <<< "$dep_entries"
     fi
+    # shellcheck disable=SC2004
+    _stack_node[$id]=""
+    return 0
+}
 
-    local -a keep_visiting=()
-    for x in "${__ulpm_visiting_ref[@]}"; do
-        [[ "$x" == "$id" ]] || keep_visiting+=("$x")
+_deps_emit_order() {
+    local id="$1"
+    local -n _sel_emit="$2" _done_emit="$3" _stack_emit="$4" _order_emit="$5"
+    [[ -n "${_done_emit[$id]:-}" ]] && return 0
+    if [[ -n "${_stack_emit[$id]:-}" ]]; then
+        error "Dependency cycle detected while ordering '$id'."
+        return 1
+    fi
+    # shellcheck disable=SC2004
+    _stack_emit[$id]=1
+    local row="${_sel_emit[$id]:-}" dep deps norm
+    if [[ -n "$row" ]]; then
+        deps="$(jq -c '.dependencies[]? | select(. != null)' <<< "$row" 2>/dev/null || true)"
+        while IFS= read -r dep; do
+            [[ -n "$dep" ]] || continue
+            norm="$(_deps_normalize_item "$dep")" || {
+                error "Invalid dependency metadata while ordering '$id'."
+                return 1
+            }
+            dep="${norm%%$'\t'*}"
+            [[ -n "${_sel_emit[$dep]:-}" ]] || continue
+            _deps_emit_order "$dep" "$2" "$3" "$4" "$5" || return 1
+        done <<< "$deps"
+    fi
+    # shellcheck disable=SC2004
+    _stack_emit[$id]=""
+    # shellcheck disable=SC2004
+    _done_emit[$id]=1
+    [[ -n "$row" ]] && _order_emit+=("$row")
+    return 0
+}
+
+# Resolve roots into an immutable JSON plan (dependencies first).
+# Usage: _deps_resolve_plan [--upgrade-roots] [--repo <name>] <root>...
+_deps_resolve_plan() {
+    local upgrade_roots=0 preferred=''
+    while (( $# )); do
+        case "$1" in
+            --upgrade-roots) upgrade_roots=1; shift ;;
+            --repo)
+                [[ -n "${2:-}" ]] || { error '--repo requires a repository name.'; return 2; }
+                preferred="$2"; shift 2
+                ;;
+            --) shift; break ;;
+            *) break ;;
+        esac
     done
-    __ulpm_visiting_ref=("${keep_visiting[@]}")
+    (( $# > 0 )) || { error 'No root package to resolve.'; return 2; }
 
-    __ulpm_done_ref+=("$id")
-    __ulpm_plan_ref+=("$id")
+    local root="${ULPM_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/ulpm}/repos"
+    local -a roots=("$@")
+    # shellcheck disable=SC2034
+    local -A cons=() sel=() sat=() stack=()
+    local i root_id pref installed candidate cand_version force
+    for i in "${!roots[@]}"; do
+        root_id="${roots[$i]}"
+        pref=''
+        [[ -n "$preferred" && "$i" -eq 0 ]] && pref="$preferred"
+        force=0
+        if (( upgrade_roots )); then
+            installed="$(_deps_installed_version "$root_id" 2>/dev/null || true)"
+            if [[ -n "$installed" ]]; then
+                candidate="$(_deps_select_candidate "$root_id" '' "$pref" "$root")" || return 1
+                cand_version="$(jq -r '.version' <<< "${candidate#*$'\t'}")"
+                _deps_compare "$cand_version" '>' "$installed" && force=1
+            fi
+        fi
+        _deps_resolve_node "$root_id" '' "$pref" "$force" "$root" cons sel sat stack || return 1
+    done
+
+    # shellcheck disable=SC2034
+    local -A emitted=() order_stack=()
+    local -a ordered=()
+    for root_id in "${roots[@]}"; do
+        _deps_emit_order "$root_id" sel emitted order_stack ordered || return 1
+    done
+
+    local row id constraint
+    for row in "${ordered[@]}"; do
+        id="$(jq -r '.id' <<< "$row")"
+        constraint="$(_deps_join_constraints "${cons[$id]:-}")"
+        jq -c --arg constraint "$constraint" \
+            '. + {constraint:$constraint} | {id,name,version,arch,repo,file,sha256,constraint}' <<< "$row"
+    done
+}
+
+_deps_resolve_repo_plan() {
+    local target="$1" plan line id version arch repo constraint
+    check_dependencies jq || return 1
+    [[ -d "${ULPM_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/ulpm}/repos" ]] || {
+        error "No repository indexes cached; run 'ulpm repo update' first."
+        return 1
+    }
+    plan="$(_deps_resolve_plan "$target")" || return 1
+    printf 'Dependency installation plan (dependencies first):\n'
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        id="$(jq -r '.id' <<< "$line")"
+        version="$(jq -r '.version' <<< "$line")"
+        arch="$(jq -r '.arch' <<< "$line")"
+        repo="$(jq -r '.repo' <<< "$line")"
+        constraint="$(jq -r '.constraint' <<< "$line")"
+        printf '  %s %s (%s) from %s [%s]\n' "$id" "$version" "$arch" "$repo" "$constraint"
+    done <<< "$plan"
 }
