@@ -79,6 +79,23 @@ ULPM_ALLOW_KEY_ROTATION=1 ulpm install new-version.lpk
 
 Use this only after independently verifying the new key. It bypasses an important protection.
 
+### App identity and direct-run
+
+An `app_id` belongs to the publisher that installed it first. `installed.db` stores the signer fingerprint, and both installation and direct execution compare it:
+
+- A different signer claiming an installed `app_id` is refused with an explicit publisher-conflict message.
+- Direct-run of a package whose `app_id` is not installed uses a temporary, isolated data directory that is removed on exit. It never touches `~/.var/app/<app_id>`.
+- Direct-run of an installed `app_id` uses the persistent data directory only when both the `app_id` and the signer fingerprint match.
+- An installed entry without a pinned fingerprint (legacy database) is refused for direct-run until it is reinstalled with a publisher.
+
+### Trust model decisions
+
+- **Generated keys are auto-trusted.** `ulpm keygen` and the default keypair add their public key to the local trust store. This is a local convenience: whoever owns the private key can sign, so it is not a statement about a remote publisher.
+- **Personal keys count as trusted.** Verification accepts public keys from `trusted_keys/` and from the local `keys/` directory. The latter is the user's own key material, not a third-party trust decision.
+- **No expiry or revocation protocol.** There is no CRL, key expiry or online revocation. To stop trusting a key, remove its `.pub` file from `trusted_keys/` (and `keys/` if applicable). Already installed applications remain pinned to their recorded fingerprint; removing the key does not uninstall them. Rotation is the explicit `ULPM_ALLOW_KEY_ROTATION=1` path above.
+- **Signature domains are separated by verification path, not by a cryptographic tag.** Package signatures are a fixed 104-byte trailer over the payload digest; repository indexes use a detached signature file over `index.json`. The two verifiers are distinct and neither accepts the other's artifact. There is no shared "sign anything" command. A future format could add an explicit domain prefix, but that would require a new signature version.
+- Repository keys are pinned by fingerprint when a repository is added; trusting a key for packages does not automatically trust it for a repository.
+
 ## Repository security
 
 - `repo add` pins the Ed25519 public key by SHA-256 fingerprint.

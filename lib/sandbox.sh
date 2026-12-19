@@ -195,6 +195,27 @@ _ulpm_valid_runtime_component() {
     [[ "$v" =~ ^[A-Za-z0-9_][A-Za-z0-9._+-]*$ ]]
 }
 
+# 0 = app_id is installed and the package signer matches its pinned publisher
+# 1 = app_id is not installed (caller must use ephemeral data)
+# 2 = installed app_id but signer missing/mismatched (caller must refuse)
+_ulpm_run_identity_check() {
+    local db_file="${1:-}" app_id="${2:-}" pkg_fp="${3:-}" pinned
+    [[ -n "$app_id" ]] || return 1
+    [[ -f "$db_file" && ! -L "$db_file" ]] || return 1
+    _db_app_id_exists "$db_file" "$app_id" || return 1
+    pinned="$(_db_get_publisher_by_id "$db_file" "$app_id" 2>/dev/null || true)"
+    if [[ -z "$pinned" ]]; then
+        error "Refusing to run '$app_id': it is installed without a pinned publisher. Reinstall it to establish a pin."
+        return 2
+    fi
+    if [[ -z "$pkg_fp" || "$pkg_fp" != "$pinned" ]]; then
+        error "Refusing to run '$app_id': installed publisher is '$pinned', this package signer is '${pkg_fp:-unsigned}'."
+        error "An app_id belongs to its first publisher; use a different app_id or remove the installed application."
+        return 2
+    fi
+    return 0
+}
+
 # D-Bus names accepted for xdg-dbus-proxy talk/own rules. A trailing .* is the
 # only wildcard form allowed.
 _ulpm_valid_dbus_rule() {
@@ -557,7 +578,7 @@ lpk_run_rootfs() {
         exec_bin="/$exec_bin"
     fi
 
-    local app_data_dir="$HOME/.var/app/$app_id"
+    local app_data_dir="${ULPM_SANDBOX_APP_DATA_DIR:-$HOME/.var/app/$app_id}"
     mkdir -p "$app_data_dir/home" "$app_data_dir/cache" "$app_data_dir/tmp"
 
     # [ULPM v6.1.1] Mount point for /home: rootfs may not have /home (Debian
@@ -938,6 +959,7 @@ lpk_run_isolated() {
         fi
         [[ -n "${mnt_dir:-}" && -d "$mnt_dir" ]] && rm -rf "$mnt_dir"
         [[ -n "${verified_pkg:-}" ]] && rm -rf -- "$(dirname -- "$verified_pkg")"
+        [[ -n "${ephemeral_data_dir:-}" && -d "$ephemeral_data_dir" ]] && rm -rf -- "$ephemeral_data_dir"
     }
 
     trap '_cleanup_sandbox_instance; exit 130' INT
@@ -1039,6 +1061,19 @@ lpk_run_isolated() {
 
     local publisher_fp
     publisher_fp="$(package_publisher_fingerprint "$pkg_path" 2>/dev/null || true)"
+
+    # An app_id belongs to the publisher that installed it. A different
+    # signer is refused; a package whose app_id is not installed runs with
+    # ephemeral data instead of touching ~/.var/app/<app_id>.
+    local identity_db identity_rc=0
+    identity_db="${ULPM_DB:-${ULPM_DATA_HOME:-$HOME/.local/share/ulpm}/installed.db}"
+    _ulpm_run_identity_check "$identity_db" "$app_id" "${publisher_fp:-}" || identity_rc=$?
+    if (( identity_rc == 2 )); then
+        _cleanup_sandbox_instance
+        trap - EXIT
+        return 1
+    fi
+
     granted_json="$(_ulpm_consent_resolve "$app_id" "$requested_json" "${publisher_fp:-unknown}" "$profile_name")" || {
         error "Could not resolve consented permissions for '$app_id'."
         _cleanup_sandbox_instance
@@ -1073,6 +1108,35 @@ lpk_run_isolated() {
         }
     fi
 
+    local app_data_dir ephemeral_data_dir=""
+    if (( identity_rc == 0 )); then
+        app_data_dir="$HOME/.var/app/$app_id"
+    else
+        local ephemeral_base="${XDG_RUNTIME_DIR:-$cache_dir}"
+        mkdir -p -- "$ephemeral_base" 2>/dev/null || ephemeral_base="$cache_dir"
+        mkdir -p -- "$ephemeral_base" || {
+            error "Cannot create ephemeral runtime directory: $ephemeral_base"
+            _cleanup_sandbox_instance
+            trap - EXIT
+            return 1
+        }
+        app_data_dir="$(mktemp -d "$ephemeral_base/ulpm-ephemeral-${app_id}.XXXXXX")" || {
+            error "Cannot create ephemeral application data directory."
+            _cleanup_sandbox_instance
+            trap - EXIT
+            return 1
+        }
+        ephemeral_data_dir="$app_data_dir"
+        log "App '$app_id' is not installed with this publisher; using ephemeral data."
+    fi
+    mkdir -p "$app_data_dir/home" "$app_data_dir/config" "$app_data_dir/data" "$app_data_dir/cache" || {
+        error "Cannot create application data directory: $app_data_dir"
+        _cleanup_sandbox_instance
+        trap - EXIT
+        return 1
+    }
+    export ULPM_SANDBOX_APP_DATA_DIR="$app_data_dir"
+
     if lpk_is_rootfs "$mnt_dir" "$manifest_file"; then
         local rootfs_rc=0
         lpk_run_rootfs "$mnt_dir" "$app_id" "$exec_bin" "$cli_force_offline" "$(jq -r '.network' <<< "$granted_json")" \
@@ -1081,6 +1145,7 @@ lpk_run_isolated() {
         trap - EXIT
         return "$rootfs_rc"
     fi
+    unset ULPM_SANDBOX_APP_DATA_DIR
 
     local allow_net allow_gpu allow_audio allow_gui
     local dev_dri dev_input dev_hidraw dev_usb dev_kvm
@@ -1097,9 +1162,6 @@ lpk_run_isolated() {
     dev_hidraw="$(jq -r '.devices.hidraw' <<< "$granted_json")"
     dev_usb="$(jq -r '.devices.usb' <<< "$granted_json")"
     dev_kvm="$(jq -r '.devices.kvm' <<< "$granted_json")"
-
-    local app_data_dir="$HOME/.var/app/$app_id"
-    mkdir -p "$app_data_dir/home" "$app_data_dir/config" "$app_data_dir/data" "$app_data_dir/cache"
 
     local run_uid run_user_dir dl_host_dir
     run_uid="$(id -u)"
