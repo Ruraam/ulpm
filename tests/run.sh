@@ -38,6 +38,7 @@ source "$ULPM_LIB_DIR/manage.sh"
 
 TESTS=0
 FAILURES=0
+SKIPPED=0
 
 pass() {
     TESTS=$((TESTS + 1))
@@ -48,6 +49,12 @@ fail() {
     TESTS=$((TESTS + 1))
     FAILURES=$((FAILURES + 1))
     printf 'not ok %d - %s\n' "$TESTS" "$1" >&2
+}
+
+skip() {
+    TESTS=$((TESTS + 1))
+    SKIPPED=$((SKIPPED + 1))
+    printf 'ok %d - # SKIP %s\n' "$TESTS" "$1"
 }
 
 assert_true() {
@@ -124,6 +131,88 @@ else
         package_publisher_fingerprint "$TEST_TMP/unsigned.lpk"
 fi
 
+# Issue #5: confine manifest-controlled paths
+RUNTIMES_BASE="$TEST_TMP/runtimes-escape"
+mkdir -p "$RUNTIMES_BASE/runtimes" \
+    "$RUNTIMES_BASE/host-escape/latest/$(detect_arch)/default/usr" \
+    "$RUNTIMES_BASE/runtimes/good/1.0/usr" \
+    "$RUNTIMES_BASE/runtimes/org.example.runtime/1.0/$(detect_arch)/default/usr"
+
+_run_with_runtimes() {
+    env ULPM_RUNTIMES_DIR="$RUNTIMES_BASE/runtimes" \
+        bash -c "source '$ULPM_LIB_DIR/utils.sh'; source '$ULPM_LIB_DIR/sandbox.sh'; $1" >/dev/null 2>&1
+}
+
+assert_false "reject runtime id traversal (..)" \
+    _run_with_runtimes "resolve_shared_runtime '../host-escape' latest default"
+assert_false "reject runtime id containing a slash" \
+    _run_with_runtimes "resolve_shared_runtime 'org/example' latest default"
+assert_false "reject absolute runtime id" \
+    _run_with_runtimes "resolve_shared_runtime '/tmp/evil' latest default"
+assert_false "reject runtime_abi traversal" \
+    _run_with_runtimes "resolve_shared_runtime 'good' '1.0' '..'"
+assert_true "accept a normal runtime identifier" \
+    _run_with_runtimes "resolve_shared_runtime 'org.example.runtime' '1.0' 'default'"
+
+PAYLOAD_MNT="$TEST_TMP/payload-mnt"
+HOST_ROOT="$TEST_TMP/host-root-escape"
+mkdir -p "$PAYLOAD_MNT" "$HOST_ROOT/etc" "$HOST_ROOT/usr" "$HOST_ROOT/bin"
+ln -s "$HOST_ROOT" "$PAYLOAD_MNT/root"
+if declare -F _ulpm_payload_root >/dev/null 2>&1; then
+    assert_false "refuse payload root symlink escaping the package mount" \
+        _ulpm_payload_root "$PAYLOAD_MNT"
+else
+    fail "payload root confinement helper is missing"
+fi
+
+PAYLOAD_MNT_OK="$TEST_TMP/payload-mnt-ok"
+mkdir -p "$PAYLOAD_MNT_OK/root"
+if declare -F _ulpm_payload_root >/dev/null 2>&1; then
+    assert_eq "accept a real payload root inside the package mount" \
+        "$PAYLOAD_MNT_OK/root" "$(_ulpm_payload_root "$PAYLOAD_MNT_OK" 2>/dev/null || true)"
+else
+    fail "payload root confinement helper is missing"
+fi
+
+if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&1; then
+    MANIFEST_STAGE="$TEST_TMP/manifest-link"
+    mkdir -p "$MANIFEST_STAGE/stage/meta" "$MANIFEST_STAGE/stage/bin"
+    printf '#!/bin/sh\nexit 0\n' > "$MANIFEST_STAGE/stage/bin/demo"
+    chmod 755 "$MANIFEST_STAGE/stage/bin/demo"
+    printf '{"id":"io.lpk.manifestlink","name":"manifestlink","version":"1.0.0","arch":"all","exec":"bin/demo"}\n' \
+        > "$MANIFEST_STAGE/real-manifest.json"
+    ln -s "$MANIFEST_STAGE/real-manifest.json" "$MANIFEST_STAGE/stage/meta/manifest.json"
+    mksquashfs "$MANIFEST_STAGE/stage" "$MANIFEST_STAGE/pkg.lpk" -noappend -quiet >/dev/null 2>&1
+    cmd_sign "$MANIFEST_STAGE/pkg.lpk" "$ULPM_KEYS_DIR/testkey.priv" >/dev/null 2>&1
+
+    manifest_out=""
+    manifest_rc=0
+    manifest_out="$(ULPM_UNSAFE_NO_SANDBOX=1 lpk_run_isolated --no-gui "$MANIFEST_STAGE/pkg.lpk" 2>&1)" || manifest_rc=$?
+    assert_eq "refuse a symlinked manifest before execution" "1" "$manifest_rc"
+    case "$manifest_out" in
+        *"symlinked package manifest"*) pass "report the symlinked manifest" ;;
+        *) fail "report the symlinked manifest (got: ${manifest_out//$'\n'/ })" ;;
+    esac
+else
+    skip "manifest symlink regression (squashfs-tools not installed)"
+fi
+
+TOCTOU_A="$TEST_TMP/toctou-a.lpk"
+TOCTOU_B="$TEST_TMP/toctou-b.lpk"
+head -c 2048 /dev/urandom > "$TOCTOU_A"
+head -c 2048 /dev/urandom > "$TOCTOU_B"
+cmd_sign "$TOCTOU_A" "$ULPM_KEYS_DIR/testkey.priv" >/dev/null 2>&1
+cmd_sign "$TOCTOU_B" "$ULPM_KEYS_DIR/testkey.priv" >/dev/null 2>&1
+TOCTOU_A_HASH="$(sha256sum "$TOCTOU_A" | awk '{print $1}')"
+if declare -F _ulpm_private_verified_copy >/dev/null 2>&1; then
+    TOCTOU_COPY="$(_ulpm_private_verified_copy "$TOCTOU_A" "$TEST_TMP/toctou-private" 2>/dev/null || true)"
+    cp -- "$TOCTOU_B" "$TOCTOU_A"
+    assert_eq "verified private copy is immune to source substitution" \
+        "$TOCTOU_A_HASH" "$(sha256sum "$TOCTOU_COPY" 2>/dev/null | awk '{print $1}')"
+else
+    fail "private verified copy helper is missing"
+fi
+
 # Publisher pinning policy and database persistence
 assert_true "accept first install without pin" _manage_check_publisher_pin '' 'newfp' demo
 assert_true "accept unchanged pin" _manage_check_publisher_pin 'samefp' 'samefp' demo
@@ -190,7 +279,7 @@ if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&
         assert_eq "e2e store rotated fingerprint in database" "$E2E_FP2" \
             "$(cut -d'|' -f6 "$ULPM_DB")"
 
-        if PROOT_TMP_DIR="$E2E_DIR" "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P1" \
+        if PROOT_TMP_DIR="$E2E_DIR" bash "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P1" \
             > "$E2E_DIR/failclosed.out" 2>&1; then
             fail "e2e refuse unsandboxed execution"
         else
@@ -202,7 +291,7 @@ if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&
             fail "e2e print fail-closed diagnostic"
         fi
 
-        if PROOT_TMP_DIR="$E2E_DIR" ULPM_UNSAFE_NO_SANDBOX=1 "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P1" \
+        if PROOT_TMP_DIR="$E2E_DIR" ULPM_UNSAFE_NO_SANDBOX=1 bash "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P1" \
             > "$E2E_DIR/unsafe.out" 2>&1; then
             pass "e2e honor explicit unsafe override"
         else
@@ -216,7 +305,9 @@ if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&
     else
         fail "e2e generate test keypairs"
     fi
+else
+    skip "end-to-end install/run tests (squashfs-tools not installed)"
 fi
 
-printf '\n%d tests, %d failure(s)\n' "$TESTS" "$FAILURES"
+printf '\n%d tests, %d failure(s), %d skipped\n' "$TESTS" "$FAILURES" "$SKIPPED"
 (( FAILURES == 0 ))
