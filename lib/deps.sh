@@ -236,6 +236,7 @@ _deps_add_constraint() {
     local id="$2" spec="${3:-}" cur
     [[ -n "$spec" ]] || return 0
     cur="${_cons_add_ref[$id]:-}"
+    # shellcheck disable=SC2004
     case " $cur " in
         *" $spec "*) ;;
         *) _cons_add_ref[$id]="$cur $spec" ;;
@@ -333,6 +334,7 @@ _deps_resolve_node() {
         row="$(_deps_select_candidate "$id" "$constraints" "$preferred" "$root")" || return 1
         repo="${row%%$'\t'*}"
         row="${row#*$'\t'}"
+        # shellcheck disable=SC2004
         _sel_node[$id]="$(jq -c --arg repo "$repo" '. + {repo:$repo}' <<< "$row")"
     else
         installed="$(_deps_installed_version "$id" 2>/dev/null || true)"
@@ -340,20 +342,24 @@ _deps_resolve_node() {
             if _deps_constraints_satisfied "${_sat_node[$id]}" "$constraints"; then
                 return 0
             fi
+            # shellcheck disable=SC2004
             _sat_node[$id]=""
         fi
         if [[ -n "$installed" && "$force" != 1 ]] && \
            _deps_constraints_satisfied "$installed" "$constraints"; then
+            # shellcheck disable=SC2004
             _sat_node[$id]="$installed"
             return 0
         fi
         row="$(_deps_select_candidate "$id" "$constraints" "$preferred" "$root")" || return 1
         repo="${row%%$'\t'*}"
         row="${row#*$'\t'}"
+        # shellcheck disable=SC2004
         _sel_node[$id]="$(jq -c --arg repo "$repo" '. + {repo:$repo}' <<< "$row")"
     fi
 
     selected_row="${_sel_node[$id]}"
+    # shellcheck disable=SC2004
     _stack_node[$id]=1
     dep_entries="$(jq -c '.dependencies[]? | select(. != null)' <<< "$selected_row" 2>/dev/null || true)"
     if [[ -n "$dep_entries" ]]; then
@@ -369,6 +375,7 @@ _deps_resolve_node() {
                 "$6" "$7" "$8" "$9" || return 1
         done <<< "$dep_entries"
     fi
+    # shellcheck disable=SC2004
     _stack_node[$id]=""
     return 0
 }
@@ -381,6 +388,7 @@ _deps_emit_order() {
         error "Dependency cycle detected while ordering '$id'."
         return 1
     fi
+    # shellcheck disable=SC2004
     _stack_emit[$id]=1
     local row="${_sel_emit[$id]:-}" dep deps norm
     if [[ -n "$row" ]]; then
@@ -396,7 +404,9 @@ _deps_emit_order() {
             _deps_emit_order "$dep" "$2" "$3" "$4" "$5" || return 1
         done <<< "$deps"
     fi
+    # shellcheck disable=SC2004
     _stack_emit[$id]=""
+    # shellcheck disable=SC2004
     _done_emit[$id]=1
     [[ -n "$row" ]] && _order_emit+=("$row")
     return 0
