@@ -118,6 +118,8 @@ ulpm transaction install io.lpk.firefox io.lpk.vlc io.lpk.codecs
 7. **Commit**: install each package in order with `ULPM_TRANSACTION_ACTIVE=1`.
 8. **Finalize**: `fsync` state and remove the WAL entry.
 
+Permission consent is not requested inside a transaction. Packages installed by a transaction keep no consent record; their first interactive run prompts, and a non-interactive run uses least privilege.
+
 If any step fails, the snapshot is restored in reverse order. `SIGINT`, `SIGTERM` and `SIGHUP` trigger the same rollback.
 
 ### `--repo`

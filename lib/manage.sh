@@ -211,15 +211,18 @@ _manage_cleanup_install() {
 
 cmd_permissions() {
     local action="show" target=""
-    if [[ "${1:-}" == "reset" ]]; then
-        action="reset"
-        target="${2:-}"
-    else
-        target="${1:-}"
-    fi
+    case "${1:-}" in
+        reset|revoke|grant)
+            action="$1"
+            target="${2:-}"
+            ;;
+        *)
+            target="${1:-}"
+            ;;
+    esac
 
     [[ -n "$target" ]] || {
-        error "Usage: ulpm permissions [reset] <app_name|app_id>"
+        error "Usage: ulpm permissions [show|grant|revoke|reset] <app_name|app_id>"
         return 1
     }
 
@@ -243,65 +246,75 @@ cmd_permissions() {
         return 0
     fi
 
-    local tmp_m effective_json
-    tmp_m="$(mktemp "${TMPDIR:-/tmp}/ulpm-perm.XXXXXX.json")" || return 1
-    printf '%s' "$manifest_raw" > "$tmp_m"
-    effective_json="$(manifest_resolve_effective "$tmp_m" "$app_id")"
-    rm -f -- "$tmp_m"
+    local consent_file
+    consent_file="$(_ulpm_consent_file "$app_id")"
+    if [[ "$action" == "revoke" ]]; then
+        [[ ! -L "$consent_file" ]] || { error "Refusing symlinked consent record: $consent_file"; return 1; }
+        if [[ -f "$consent_file" ]]; then
+            rm -f -- "$consent_file" || return 1
+            sync_dir "$(_ulpm_consents_dir)" 2>/dev/null || true
+            info "Permission consent revoked for [$app_id]."
+        else
+            info "No permission consent recorded for [$app_id]."
+        fi
+        return 0
+    fi
 
-    local override_file="${ULPM_OVERRIDES_DIR:-$HOME/.config/ulpm/overrides}/${app_id}.json"
+    local override_file="${ULPM_OVERRIDES_DIR:-${ULPM_CONFIG_HOME:-$HOME/.config}/ulpm/overrides}/${app_id}.json"
+    local eff_json="$manifest_raw"
+    if [[ -f "$override_file" && ! -L "$override_file" ]]; then
+        eff_json="$(jq -s '.[0] * .[1]' <(printf '%s' "$manifest_raw") "$override_file" 2>/dev/null || printf '%s' "$manifest_raw")"
+    fi
+
+    local requested_json profile_name=""
+    requested_json="$(_ulpm_permissions_normalize "$eff_json")" || {
+        error "Invalid permissions for [$app_id]."
+        return 1
+    }
+    profile_name="$(jq -r '.compat_profile // empty' <<< "$eff_json" 2>/dev/null || true)"
+    if [[ -n "$profile_name" ]]; then
+        requested_json="$(_ulpm_permissions_with_profile "$requested_json" "$profile_name")" || return 1
+    fi
+
+    local publisher_fp
+    publisher_fp="$(package_publisher_fingerprint "$lpk_file" 2>/dev/null || true)"
+    publisher_fp="${publisher_fp:-unknown}"
+
+    if [[ "$action" == "grant" ]]; then
+        _ulpm_consent_write "$app_id" "$requested_json" "$publisher_fp" "$profile_name" || return 1
+        info "Permission consent granted for [$app_id]."
+        return 0
+    fi
 
     printf '%s\n' '================================================================================'
-    printf '\033[1mEffective Sandbox Permissions for [%s]\033[0m\n' "$app_id"
-    if [[ -f "$override_file" ]]; then
-        printf '\033[1;33m[!] User Overrides Active (%s)\033[0m\n' "$override_file"
+    printf '\033[1mSandbox Permissions for [%s]\033[0m\n' "$app_id"
+    if [[ -f "$consent_file" ]]; then
+        printf '  \033[0;32m[+] Consent recorded:\033[0m %s\n' "$consent_file"
     else
-        printf '  \033[0;90m[i] Default package permissions (No local overrides)\033[0m\n'
+        printf '  \033[1;33m[!] No consent recorded.\033[0m First launch prompts; non-interactive launches use least privilege.\n'
+    fi
+    if [[ -f "$override_file" ]]; then
+        printf '  \033[1;33m[!] User Overrides Active (%s)\033[0m\n' "$override_file"
+    else
+        printf '  \033[0;90m[i] No local permission overrides\033[0m\n'
+    fi
+    printf '  publisher: %s\n' "$publisher_fp"
+    [[ -n "$profile_name" ]] && printf '  compatibility profile: %s\n' "$profile_name"
+    printf '%s\n' '--------------------------------------------------------------------------------'
+    printf '\033[1mRequested by the package/overrides:\033[0m\n'
+    _ulpm_permissions_describe "$requested_json"
+    local granted_json=""
+    granted_json="$(_ulpm_consent_load "$app_id" "$requested_json" "$publisher_fp" 2>/dev/null || true)"
+    printf '\033[1mGranted:\033[0m\n'
+    if [[ -n "$granted_json" ]]; then
+        _ulpm_permissions_describe "$granted_json"
+    else
+        printf '  none (least-privilege defaults apply)\n'
+        _ulpm_permissions_describe "$(_ulpm_permissions_minimal)"
     fi
     printf '%s\n' '--------------------------------------------------------------------------------'
-
-    local net gpu audio gui home dl dri input hidraw usb kvm
-    net="$(jq -r 'if has("permissions") then .permissions.network else (.network // true) end' <<< "$effective_json")"
-    gpu="$(jq -r '.permissions.gpu // true' <<< "$effective_json")"
-    audio="$(jq -r '.permissions.audio // true' <<< "$effective_json")"
-    gui="$(jq -r '.permissions.gui // true' <<< "$effective_json")"
-    home="$(jq -r '.permissions.filesystem.home // "isolated"' <<< "$effective_json")"
-    dl="$(jq -r '.permissions.filesystem.downloads // "read-write"' <<< "$effective_json")"
-
-    dri="$(jq -r '.permissions.devices.dri // true' <<< "$effective_json")"
-    input="$(jq -r '.permissions.devices.input // true' <<< "$effective_json")"
-    hidraw="$(jq -r '.permissions.devices.hidraw // false' <<< "$effective_json")"
-    usb="$(jq -r '.permissions.devices.usb // false' <<< "$effective_json")"
-    kvm="$(jq -r '.permissions.devices.kvm // false' <<< "$effective_json")"
-
-    _fmt_bool() {
-        if [[ "$1" == "true" ]]; then
-            printf '\033[0;32mAllowed\033[0m'
-        else
-            printf '\033[0;31mBlocked\033[0m'
-        fi
-    }
-
-    printf '  %-24s : %b\n' 'Network Access' "$(_fmt_bool "$net")"
-    printf '  %-24s : %b\n' 'Direct GPU / DRI' "$(_fmt_bool "$gpu")"
-    printf '  %-24s : %b\n' 'Audio (Pulse/PipeWire)' "$(_fmt_bool "$audio")"
-    printf '  %-24s : %b\n' 'Display (GUI/Wayland/X11)' "$(_fmt_bool "$gui")"
-    printf '  %-24s : \033[1m%s\033[0m\n' 'Filesystem Home' "$home"
-    printf '  %-24s : \033[1m%s\033[0m\n' 'Host Downloads' "$dl"
-    printf '  %-24s : DRI: %b | Input: %b | HID: %b | USB: %b | KVM: %b\n' \
-        'Hardware Devices' "$(_fmt_bool "$dri")" "$(_fmt_bool "$input")" "$(_fmt_bool "$hidraw")" "$(_fmt_bool "$usb")" "$(_fmt_bool "$kvm")"
-
-    local custom_paths
-    custom_paths="$(jq -r '.permissions.filesystem.custom[]? | "- \(.path) (\(.mode))"' <<< "$effective_json" 2>/dev/null || true)"
-    if [[ -n "$custom_paths" ]]; then
-        printf '  %-24s:\n%s\n' 'Custom Bind Paths' "$custom_paths"
-    fi
-
-    local dbus_talk
-    dbus_talk="$(jq -r '.permissions.dbus.session.talk[]? | "- \(@text)"' <<< "$effective_json" 2>/dev/null || true)"
-    if [[ -n "$dbus_talk" ]]; then
-        printf '  %-24s :\n%s\n' 'D-Bus Filter Rules' "$dbus_talk"
-    fi
+    printf 'Grant:  ulpm permissions grant %s\n' "$app_id"
+    printf 'Revoke: ulpm permissions revoke %s\n' "$app_id"
     printf '%s\n' '================================================================================'
 }
 
@@ -530,7 +543,7 @@ cmd_runtime() {
 # ==============================================================================
 
 cmd_install() {
-    local repo_filter="" reinstall=0 dry=0
+    local repo_filter="" reinstall=0 dry=0 accept_permissions=0
     local -a passthrough_args=()
 
     while [[ $# -gt 0 ]]; do
@@ -547,6 +560,10 @@ cmd_install() {
                 dry=1
                 shift
                 ;;
+            --accept-permissions)
+                accept_permissions=1
+                shift
+                ;;
             *)
                 passthrough_args+=("$1")
                 shift
@@ -556,7 +573,7 @@ cmd_install() {
 
     local source="${passthrough_args[0]:-}"
     [[ -n "$source" ]] || {
-        error "Usage: ulpm install [--repo <name>] [--reinstall] [--dry-run] <package.lpk|app_id|url>"
+        error "Usage: ulpm install [--repo <name>] [--reinstall] [--dry-run] [--accept-permissions] <package.lpk|app_id|url>"
         return 1
     }
 
@@ -614,7 +631,9 @@ cmd_install() {
                 fi
 
                 local ret=0
-                INSTALL_ORIGIN="repo:${r_repo}:${r_id}" cmd_install "$tmp_dl" || ret=$?
+                local -a install_args=()
+                (( accept_permissions )) && install_args+=(--accept-permissions)
+                INSTALL_ORIGIN="repo:${r_repo}:${r_id}" cmd_install "${install_args[@]}" "$tmp_dl" || ret=$?
                 rm -f -- "$tmp_dl"
                 return "$ret"
             fi
@@ -748,6 +767,32 @@ cmd_install() {
         fi
     fi
 
+    # Permission consent: interactive installs ask now; non-interactive
+    # installs defer to the first run (or --accept-permissions).
+    local eff_json="$manifest_raw" requested_json="" profile_name="" consent_ready=0
+    local override_file="${ULPM_OVERRIDES_DIR:-${ULPM_CONFIG_HOME:-$HOME/.config}/ulpm/overrides}/${app_id}.json"
+    if [[ -f "$override_file" && ! -L "$override_file" ]]; then
+        eff_json="$(jq -s '.[0] * .[1]' <(printf '%s' "$manifest_raw") "$override_file" 2>/dev/null || printf '%s' "$manifest_raw")"
+    fi
+    requested_json="$(_ulpm_permissions_normalize "$eff_json")" || {
+        _manage_cleanup_install "$tmp_lpk" ""
+        error "Invalid permissions in package '$app_id'."
+        return 1
+    }
+    profile_name="$(jq -r '.compat_profile // empty' <<< "$eff_json" 2>/dev/null || true)"
+    if [[ -n "$profile_name" ]]; then
+        requested_json="$(_ulpm_permissions_with_profile "$requested_json" "$profile_name")" || {
+            _manage_cleanup_install "$tmp_lpk" ""
+            return 1
+        }
+    fi
+    if (( accept_permissions )); then
+        consent_ready=1
+    elif [[ "${ULPM_TRANSACTION_ACTIVE:-0}" != 1 ]] && \
+         _ulpm_consent_ask "$app_id" "$requested_json" "$profile_name"; then
+        consent_ready=1
+    fi
+
     # Extract icons
     local data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
     local icon_dir="$data_home/icons/hicolor/256x256/apps"
@@ -871,6 +916,11 @@ cmd_install() {
 
     if ! write_desktop_launcher "$app_id" "$app_name"; then
         warn "Package installed, but desktop launcher creation failed."
+    fi
+
+    if (( consent_ready )); then
+        _ulpm_consent_write "$app_id" "$requested_json" "${new_publisher_fp:-unknown}" "$profile_name" || \
+            warn "Could not store permission consent; '$app_id' will run with least privilege."
     fi
 
     refresh_desktop_environment

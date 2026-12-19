@@ -14,7 +14,7 @@ Every application gets:
 - A filtered session D-Bus connection when `xdg-dbus-proxy` is available
 - A dedicated persistent data directory under `~/.var/app/<app_id>`
 
-Host paths are only exposed when the manifest or an override requests them. `/media`, `/run/media`, `/mnt` and the system D-Bus socket are bind-mounted when present.
+Host paths are only exposed when the manifest or an explicit compatibility profile requests them and the user has consented. Least-privilege defaults are: no network, no GPU/audio/GUI, no input devices, an isolated home, no Downloads or removable-media access, no system D-Bus, a private `/dev/shm`, and no framebuffer.
 
 If Bubblewrap is missing or user namespaces are disabled, ULPM refuses to execute the application. The explicit override is:
 
@@ -26,15 +26,17 @@ This disables isolation and should only be used for trusted software.
 
 ## Effective permissions
 
-The effective manifest is:
+The effective permissions are built in layers:
 
 ```text
 package manifest
       ↓ deep merge
 ~/.config/ulpm/overrides/<app_id>.json
-      ↓ runtime profile
-CLI kill switches
-      ↓
+      ↓ normalize + optional named compatibility profile
+requested permissions
+      ↓ user consent (install prompt or first run)
+granted permissions
+      ↓ CLI kill switches (reduce only)
 effective sandbox
 ```
 
@@ -44,41 +46,67 @@ Inspect the result:
 ulpm permissions <app>
 ```
 
-The output shows whether local overrides are active and each permission's effective value.
+The output shows the requested set, the granted set (or none), the publisher fingerprint, the compatibility profile and whether local overrides are active.
+
+### Consent
+
+A manifest cannot grant itself permissions. The requested set is presented to the user:
+
+- `ulpm install` prompts when it runs in an interactive terminal. `--accept-permissions` grants the requested set without prompting.
+- Multi-package transactions never prompt; consent is deferred to the first run.
+- At first run, if no matching consent exists, ULPM prompts in an interactive terminal. Without a terminal it runs with the least-privilege defaults, never with the manifest's requested set.
+- Consent is tied to the application ID, the publisher fingerprint and a hash of the exact requested permission set. Changing the publisher or widening permissions requires a new consent.
+- Records live in `~/.config/ulpm/consents/<app_id>.json` (directory `0700`, files `0600`, atomic writes). They are outside an isolated application home and masked from an application that is granted the host home.
+
+```bash
+ulpm permissions grant <app>    # grant the current requested set
+ulpm permissions revoke <app>   # remove consent; next run prompts or uses least privilege
+ulpm permissions reset <app>    # reset permission overrides (not consent)
+```
+
+Applications installed before consent support keep working: their next interactive launch shows the prompt, and a non-interactive launch gets least privilege until consent is granted. Nothing is grandfathered silently.
 
 ## Manifest permissions
 
 ```json
 {
   "permissions": {
-    "network": true,
-    "audio": true,
-    "gui": true,
-    "gpu": true,
+    "network": false,
+    "audio": false,
+    "gui": false,
+    "gpu": false,
     "filesystem": {
       "home": "isolated",
-      "downloads": "read-write",
+      "downloads": "none",
+      "removable": "none",
       "custom": [
         {"path": "/data/projects", "mode": "read-write"},
         {"path": "/etc/localtime", "mode": "ro"}
       ]
     },
     "devices": {
-      "dri": true,
-      "input": true,
+      "dri": false,
+      "input": false,
       "hidraw": false,
       "usb": false,
-      "kvm": false
+      "kvm": false,
+      "framebuffer": false
     },
     "dbus": {
       "session": {
         "talk": ["org.freedesktop.Notifications"],
         "own": ["org.example.App.*"]
-      }
+      },
+      "system": false
+    },
+    "ipc": {
+      "shared_memory": false
     }
   }
 }
 ```
+
+Every key is optional. Missing keys mean denied (`false` / `none` / `isolated`). A manifest may also name a compatibility profile with `"compat_profile": "desktop-compat"`; the profile is shown to the user and still requires consent.
 
 ### Home directory
 
@@ -87,6 +115,8 @@ The output shows whether local overrides are active and each permission's effect
 | `isolated` (default) | `$HOME` is `~/.var/app/<app_id>/home` |
 | `read` / `ro` | Host `$HOME` is mounted read-only |
 | `read-write` / `rw` | Host `$HOME` is mounted read-write |
+
+Unknown values are rejected. Even when the host home is shared, `~/.config/ulpm` (keys, repositories, consent records) is masked inside the sandbox.
 
 Even in isolated mode, these subdirectories are persistent:
 
@@ -99,15 +129,15 @@ Even in isolated mode, these subdirectories are persistent:
 
 ### Downloads
 
-ULPM detects the host Downloads directory through `xdg-user-dir DOWNLOAD`, `~/.config/user-dirs.dirs`, then common localized names.
+ULPM detects the host Downloads directory through `xdg-user-dir DOWNLOAD`, `~/.config/user-dirs.dirs`, then common localized names. It never falls back to the whole home directory: if no valid Downloads directory exists, no Downloads path is exposed. A symlinked Downloads target is resolved and checked against the sensitive-path denylist.
 
 | Value | Behavior |
 | :--- | :--- |
-| `read-write` / `rw` (default) | Read-write bind of the host Downloads directory |
+| `none` (default) | No Downloads bind |
+| `read-write` / `rw` | Read-write bind of the host Downloads directory |
 | `read` / `ro` | Read-only bind |
-| `none` or any other value | No Downloads bind |
 
-In isolated home mode, ULPM also creates `Downloads` and `Téléchargements` symlinks inside the guest home pointing to the exposed directory name.
+In isolated home mode, ULPM creates `Downloads` and `Téléchargements` symlinks inside the guest home pointing to the exposed directory name.
 
 ### Custom filesystem binds
 
@@ -118,11 +148,13 @@ Each entry has:
 ```
 
 - `mode: "ro"` or `"read"` mounts read-only.
-- Any other mode mounts read-write.
+- `mode: "rw"` or `"read-write"` mounts read-write.
+- Any other mode is rejected; it never becomes read-write.
 - The host path must exist.
 - The destination is the same absolute path inside the sandbox.
 - `/`, `/proc`, `/sys`, `/dev` and `/run` targets are rejected.
 - Paths containing `..` segments are rejected.
+- The resolved source is checked against a denylist: `~/.ssh`, `~/.gnupg`, ULPM keys/configuration, package-manager credentials and browser profiles are refused, including through an innocently named symlink. A source that contains one of these paths (for example the whole home) is refused too.
 
 ### Devices
 
@@ -133,14 +165,25 @@ Each entry has:
 | `hidraw` | `/dev/hidraw*` |
 | `usb` | `/dev/bus/usb` |
 | `kvm` | `/dev/kvm` |
+| `framebuffer` | `/dev/fb0` |
 
-`/dev/fb0` and `/run/udev` are exposed read-only when present. `/dev/shm` is shared.
+All device entries default to `false`. `/run/udev` is exposed read-only when present. `/dev/shm` is a private tmpfs unless `ipc.shared_memory` is granted.
 
 GPU permission also exposes `/usr/share/vulkan`, `/usr/share/glvnd` and NVIDIA device nodes. Audio permission exposes `/dev/snd` and the PulseAudio/PipeWire sockets.
 
+### Removable media
+
+`filesystem.removable` controls `/media`, `/run/media` and `/mnt`:
+
+| Value | Behavior |
+| :--- | :--- |
+| `none` (default) | Not exposed |
+| `read` / `ro` | Read-only |
+| `read-write` / `rw` | Read-write |
+
 ### D-Bus
 
-Session D-Bus is only wired when GUI access is enabled; `--no-gui` leaves the application without a session bus.
+Session D-Bus is only wired when GUI access is enabled; `--no-gui` leaves the application without a session bus. The system bus is only exposed when `permissions.dbus.system` is granted.
 
 When `xdg-dbus-proxy` is installed and a session bus is available, ULPM starts a filtered proxy and grants:
 
@@ -159,26 +202,28 @@ Without a proxy, the session socket is bound directly and filtering is not avail
 
 ## Runtime profiles
 
-Profiles are applied after manifest defaults and before individual kill switches.
+Named compatibility profiles are explicit and are part of the requested set (so they are shown and consented to). They are applied after manifest/override normalization and before individual kill switches.
 
 | Profile | Effect |
 | :--- | :--- |
-| `--gaming` | Network unchanged; GPU, audio, DRI, input, hidraw, USB enabled |
-| `--desktop` | GPU, audio and GUI enabled |
-| `--strict` | Network off, GPU/DRI off, input off, home isolated, Downloads off |
+| `desktop-compat` (`--desktop`) | Network, GPU, audio, GUI, DRI, input, Downloads read-write, removable media read-only |
+| `gaming` (`--gaming`) | Network, GPU, audio, GUI, DRI, input, hidraw, USB, Downloads read-write |
+| `strict` (`--strict`) | Reduction only: network off, GPU/DRI off, input off, home isolated, Downloads/removable media off, system D-Bus and shared memory off |
+
+Use `--compat <profile>` to select a named profile explicitly. Unknown names are rejected.
 
 Individual flags:
 
 | Flag | Effect |
 | :--- | :--- |
 | `--offline`, `--no-net` | Network off |
-| `--net` | Network on |
+| `--net` | Network on (still requires consent for network access) |
 | `--no-gpu` | GPU and DRI off |
 | `--no-audio` | Audio off |
 | `--no-gui` | GUI off; IPC unshared |
 | `--no-input` | Input devices off |
 
-CLI flags take precedence over profiles. For example, `--gaming --no-audio` keeps gaming device access but disables audio.
+CLI flags take precedence over profiles. Kill switches can only reduce what was granted; they never add a permission. For example, `--gaming --no-audio` keeps gaming device access but disables audio.
 
 ## Seccomp
 
@@ -226,15 +271,15 @@ A rootfs package (`type: rootfs|distro|os` or a detected `/etc` + `/usr` tree) u
 - The rootfs is mounted read-only at `/`
 - `~/.var/app/<app_id>/home` is mounted at `$HOME`
 - `~/.var/app/<app_id>/tmp` is mounted at `/tmp`
-- The host Downloads directory is mounted read-write
-- `/media`, `/run/media`, `/mnt` and the system D-Bus socket are exposed when present
+- The host Downloads directory is mounted only when granted
+- `/media`, `/run/media`, `/mnt`, the system D-Bus socket, shared `/dev/shm` and `/dev/fb0` are exposed only when the corresponding capability is granted
 - Network, GPU, audio, GUI and input can still be disabled with runtime flags
 
 Rootfs execution is intended for complete desktop or retro-gaming environments and has a broader host integration surface than application mode. Treat rootfs bundles as high-trust software.
 
 ## Overrides
 
-Overrides are small JSON fragments owned by the user. They never modify the package.
+Overrides are small JSON fragments owned by the user. They never modify the package, and they are still subject to consent: widening an override changes the requested hash and triggers a new prompt.
 
 ```bash
 ulpm override firefox --no-net
@@ -271,6 +316,7 @@ Delete the file or run `ulpm permissions reset <app>` to return to package defau
 - GPU access and shared `/dev/shm` increase the attack surface.
 - Direct D-Bus fallback without `xdg-dbus-proxy` exposes the unfiltered session bus.
 - `read-write` home access, custom binds, USB and KVM access are powerful grants.
+- Consent records are per user and per publisher fingerprint; they do not make an untrusted package trustworthy.
 - Application data under `~/.var/app/<app_id>` survives removal unless `--purge` is used.
 - ULPM is a user-space sandbox, not a virtual machine. A malicious application with granted kernel devices or host filesystem access may escape the intended security boundary.
 

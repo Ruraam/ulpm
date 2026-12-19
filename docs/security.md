@@ -126,16 +126,19 @@ This override prints a warning and runs without isolation. Use it only for debug
 | Capabilities | All dropped |
 | `/usr`, `/lib`, `/bin`, `/sbin` | Read-only host bind (or shared runtime) |
 | `/sys` | Read-only |
-| `/proc`, `/dev` | Fresh instances |
+| `/proc`, `/dev` | Fresh instances; private `/dev/shm` unless granted |
 | `/tmp`, `/run`, `/var/tmp` | Private tmpfs |
 | Application payload | Read-only at `/app` |
 | Home | `~/.var/app/<app_id>/home` mapped to `$HOME` |
 | `~/.config`, `~/.local/share`, `~/.cache` | Per-app directories |
 | Network | Shared only if `permissions.network` is true |
 | GPU/audio/input | Per permissions |
+| Removable media, system D-Bus, framebuffer | Only when explicitly granted |
 | Session D-Bus | Filtered by `xdg-dbus-proxy` when available |
 | Seccomp | Applied with `--strict` when a filter is present |
 | Environment | Whitelist only |
+
+Manifest permissions are requests, not grants: the user consents at install (interactive) or first run, and non-interactive runs without consent get the least-privilege defaults. Consent records live under `~/.config/ulpm/consents/`.
 
 ### Package path confinement
 
@@ -152,7 +155,7 @@ These checks do not defend against a process running as the same user that can m
 
 ### Rootfs mode
 
-Rootfs packages mount their image as `/` inside the sandbox, bind the app data home, a private `/tmp`, and selected host sockets/devices. The host filesystem is not visible except for explicit binds (downloads, media mounts, input, GPU, audio).
+Rootfs packages mount their image as `/` inside the sandbox, bind the app data home, a private `/tmp`, and selected host sockets/devices only when consented. The host filesystem is not visible except for explicit binds (Downloads, removable media, input, GPU, audio, system D-Bus).
 
 ### Environment whitelist
 
@@ -175,11 +178,12 @@ Only display, locale, theme, audio, GPU and desktop-session variables are forwar
 ```
 
 - `home`: `isolated` (default), `read`, `read-write`
-- `downloads`: `none`, `read`, `read-write`
-- `custom[].path`: absolute host path, validated and resolved
-- `custom[].mode`: `read` or `read-write`; anything else is rejected
+- `downloads`: `none` (default), `read`, `read-write`
+- `removable`: `none` (default), `read`, `read-write`
+- `custom[].path`: absolute host path, validated and resolved against a sensitive-path denylist
+- `custom[].mode`: `read`/`ro` or `read-write`/`rw`; anything else is rejected
 
-`--bind <host>:<dest>` adds an ad-hoc bind. Destinations are validated and cannot target unsafe paths.
+`--bind <host>:<dest>` adds an ad-hoc bind. Destinations are validated, and the resolved source is subject to the same denylist. Unknown modes never become read-write.
 
 ## Network
 
@@ -198,7 +202,7 @@ When `xdg-dbus-proxy` is available:
 
 When the proxy is unavailable, ULPM binds the session bus socket directly. This gives the application broad session-bus access. Install `xdg-dbus-proxy` for meaningful filtering.
 
-The system bus socket is bind-mounted when present. System services still enforce their own PolicyKit and D-Bus policies; the sandbox does not grant additional system privileges.
+The system bus socket is bind-mounted only when `permissions.dbus.system` is granted. System services still enforce their own PolicyKit and D-Bus policies; the sandbox does not grant additional system privileges.
 
 ## Graphics, audio and devices
 
