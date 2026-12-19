@@ -101,6 +101,50 @@ assert_false "refuse unsandboxed execution by default" \
 assert_true "allow explicit unsafe override" \
     env ULPM_UNSAFE_NO_SANDBOX=1 bash -c "source '$ULPM_LIB_DIR/utils.sh'; source '$ULPM_LIB_DIR/sandbox.sh'; _ulpm_refuse_unsandboxed test >/dev/null 2>&1"
 
+# D-Bus validation and the --strict ceiling
+assert_true "accept a normal D-Bus rule" _ulpm_valid_dbus_rule 'org.freedesktop.portal.Desktop'
+assert_true "accept a trailing D-Bus wildcard" _ulpm_valid_dbus_rule 'org.example.App.*'
+assert_false "reject a D-Bus rule with spaces" _ulpm_valid_dbus_rule 'org.example App'
+assert_false "reject a D-Bus rule with empty element" _ulpm_valid_dbus_rule 'org..example'
+assert_false "reject a D-Bus rule smuggling an option" _ulpm_valid_dbus_rule '--bind=/tmp'
+assert_false "reject a newline in a D-Bus rule" _ulpm_valid_dbus_rule $'org.example\n--own=org.evil'
+
+assert_true "validate the manifest D-Bus rule set" \
+    _ulpm_dbus_rules_valid '{"permissions":{"dbus":{"session":{"talk":["org.freedesktop.Notifications"],"own":["org.example.*"]}}}}'
+assert_false "reject an invalid manifest D-Bus rule" \
+    _ulpm_dbus_rules_valid '{"permissions":{"dbus":{"session":{"talk":["--bind=/tmp"]}}}}'
+DBUS_ARGS="$(_ulpm_dbus_proxy_args io.lpk.demo /run/bus /tmp/proxy.sock '{"permissions":{"dbus":{"session":{"talk":["org.freedesktop.Notifications"],"own":["org.example.*"]}}}}')"
+assert_true "proxy arguments include manifest talk rules" grep -Fxq -- '--talk=org.freedesktop.Notifications' <<< "$DBUS_ARGS"
+assert_true "proxy arguments include manifest own rules" grep -Fxq -- '--own=org.example.*' <<< "$DBUS_ARGS"
+
+MAX_PERMS="$(_ulpm_permissions_normalize '{"permissions":{"network":true,"gpu":true,"audio":true,"gui":true,"filesystem":{"home":"read-write","downloads":"read-write","removable":"read-write","custom":[{"path":"/tmp/ulpm-bind","mode":"read-write"}]},"devices":{"dri":true,"input":true,"hidraw":true,"usb":true,"kvm":true,"framebuffer":true},"dbus":{"system":true,"session":{"talk":["org.example.*"],"own":["org.example.*"]}},"ipc":{"shared_memory":true}}}')"
+STRICT_PERMS="$(_ulpm_apply_strict_ceiling "$MAX_PERMS")"
+for key in network gpu audio; do
+    assert_eq "strict ceiling cuts $key" "false" "$(jq -r --arg k "$key" '.[$k]' <<< "$STRICT_PERMS")"
+done
+for key in dri input hidraw usb kvm framebuffer; do
+    assert_eq "strict ceiling cuts device $key" "false" "$(jq -r --arg k "$key" '.devices[$k]' <<< "$STRICT_PERMS")"
+done
+assert_eq "strict ceiling cuts system dbus" "false" "$(jq -r '.dbus.system' <<< "$STRICT_PERMS")"
+assert_eq "strict ceiling cuts session dbus rules" "0" "$(jq -r '.dbus.session.talk | length' <<< "$STRICT_PERMS")"
+assert_eq "strict ceiling cuts shared memory" "false" "$(jq -r '.ipc.shared_memory' <<< "$STRICT_PERMS")"
+assert_eq "strict ceiling cuts custom binds" "0" "$(jq -r '.filesystem.custom | length' <<< "$STRICT_PERMS")"
+assert_eq "strict ceiling cuts removable media" "none" "$(jq -r '.filesystem.removable' <<< "$STRICT_PERMS")"
+assert_eq "strict ceiling keeps Wayland-capable GUI" "true" "$(jq -r '.gui' <<< "$STRICT_PERMS")"
+
+STRICT_BW=()
+DISPLAY=:0 _ulpm_bind_gui_sockets isolated "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" STRICT_BW false
+STRICT_BW_JOINED="${STRICT_BW[*]}"
+case "$STRICT_BW_JOINED" in
+    *ULPM_HOST_DISPLAY*) fail "strict does not forward X11 display" ;;
+    *) pass "strict does not forward X11 display" ;;
+esac
+STRICT_BW2=()
+DISPLAY=:0 _ulpm_bind_gui_sockets isolated "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" STRICT_BW2 true
+case "${STRICT_BW2[*]}" in
+    *ULPM_HOST_DISPLAY*) pass "non-strict still forwards X11 display" ;;
+    *) fail "non-strict still forwards X11 display" ;;
+esac
 # GitHub token boundary
 assert_true "allow token for HTTPS github.com" _stream_github_auth_allowed 'https://github.com/o/r/releases/download/x.lpk'
 assert_true "allow token for HTTPS githubusercontent" _stream_github_auth_allowed 'https://objects.githubusercontent.com/blob'
@@ -609,16 +653,18 @@ EOF
 
         _run_fake_sandbox() (
             local log="$1" pkg="$2"
+            shift 2
             is_proot() { return 1; }
             can_use_fuse() { return 1; }
-            # shellcheck disable=SC2031
+            # shellcheck disable=SC2030,SC2031
             export PATH="$FAKE_BIN:$PATH"
+            # shellcheck disable=SC2030
             export ULPM_FAKE_BWRAP_LOG="$log"
-            lpk_run_isolated --no-gui "$pkg" >/dev/null 2>&1
+            lpk_run_isolated "$@" "$pkg" >/dev/null 2>&1
         )
 
         CONSENT_LOG1="$E2E_DIR/bwrap-no-consent.args"
-        _run_fake_sandbox "$CONSENT_LOG1" "$CONSENT_PKG" || true
+        _run_fake_sandbox "$CONSENT_LOG1" "$CONSENT_PKG" --no-gui || true
         if grep -Fxq -- '--unshare-net' "$CONSENT_LOG1"; then
             pass "e2e unconsented network request is not granted"
         else
@@ -630,7 +676,7 @@ EOF
         _ulpm_consent_write io.lpk.consent-e2e "$CONSENT_REQ" "${CONSENT_PUB:-unknown}" "" >/dev/null 2>&1
 
         CONSENT_LOG2="$E2E_DIR/bwrap-consented.args"
-        _run_fake_sandbox "$CONSENT_LOG2" "$CONSENT_PKG" || true
+        _run_fake_sandbox "$CONSENT_LOG2" "$CONSENT_PKG" --no-gui || true
         if grep -Fxq -- '--share-net' "$CONSENT_LOG2"; then
             pass "e2e consented network request is granted"
         else
@@ -639,6 +685,118 @@ EOF
         assert_false "e2e no unconsented media bind" grep -Fq -- '--bind-try /media' "$CONSENT_LOG2"
         assert_false "e2e no unconsented system dbus bind" grep -Fq -- '--bind-try /run/dbus/system_bus_socket' "$CONSENT_LOG2"
         assert_false "e2e no unconsented shared shm" grep -Fq -- '--dev-bind /dev/shm' "$CONSENT_LOG2"
+
+        # --strict is a ceiling that consent cannot widen, including rootfs.
+        STRICT_STAGE="$E2E_DIR/stage-strict-rootfs"
+        STRICT_PKG="$E2E_DIR/strict-rootfs-1.0.0.lpk"
+        STRICT_CUSTOM="$E2E_DIR/strict-custom-bind"
+        mkdir -p "$STRICT_STAGE/etc" "$STRICT_STAGE/usr/bin" "$STRICT_CUSTOM"
+        printf '#!/bin/sh\nexit 0\n' > "$STRICT_STAGE/usr/bin/demo"
+        chmod 755 "$STRICT_STAGE/usr/bin/demo"
+        printf 'NAME=strict-test\n' > "$STRICT_STAGE/etc/os-release"
+        STRICT_MANIFEST="$(jq -cn --arg bind "$STRICT_CUSTOM" '{
+            id:"io.lpk.strict-rootfs",name:"strict-rootfs",version:"1.0.0",arch:"all",
+            type:"rootfs",exec:"/usr/bin/demo",
+            permissions:{network:true,audio:true,gui:true,gpu:true,
+                filesystem:{removable:"read-write",custom:[{path:$bind,mode:"read-write"}]},
+                devices:{dri:true,input:true,framebuffer:true},
+                dbus:{system:true},ipc:{shared_memory:true}}}')"
+        printf '%s\n' "$STRICT_MANIFEST" > "$STRICT_STAGE/meta-manifest.json"
+        mkdir -p "$STRICT_STAGE/meta"
+        mv "$STRICT_STAGE/meta-manifest.json" "$STRICT_STAGE/meta/manifest.json"
+        mksquashfs "$STRICT_STAGE" "$STRICT_PKG" -noappend -quiet >/dev/null
+        cmd_sign "$STRICT_PKG" "$ULPM_KEYS_DIR/e2e-k1.priv" >/dev/null 2>&1
+        STRICT_REQ="$(_ulpm_permissions_normalize "$STRICT_MANIFEST")"
+        STRICT_PUB="$(package_publisher_fingerprint "$STRICT_PKG" 2>/dev/null || true)"
+        _ulpm_consent_write io.lpk.strict-rootfs "$STRICT_REQ" "${STRICT_PUB:-unknown}" "" >/dev/null 2>&1
+
+        STRICT_LOG="$E2E_DIR/bwrap-strict-rootfs.args"
+        DISPLAY=:0 WAYLAND_DISPLAY=wayland-test \
+            _run_fake_sandbox "$STRICT_LOG" "$STRICT_PKG" --strict || true
+        assert_true "e2e strict rootfs cuts network" grep -Fxq -- '--unshare-net' "$STRICT_LOG"
+        assert_false "e2e strict rootfs never shares network" grep -Fxq -- '--share-net' "$STRICT_LOG"
+        assert_false "e2e strict rootfs cuts media" grep -Fq -- '--bind-try /media' "$STRICT_LOG"
+        assert_false "e2e strict rootfs cuts system dbus" grep -Fq -- '--bind-try /run/dbus/system_bus_socket' "$STRICT_LOG"
+        assert_false "e2e strict rootfs cuts shared shm" grep -Fq -- '--dev-bind /dev/shm' "$STRICT_LOG"
+        assert_false "e2e strict rootfs cuts audio" grep -Fq -- '--dev-bind-try /dev/snd' "$STRICT_LOG"
+        assert_false "e2e strict rootfs cuts input" grep -Fq -- '--dev-bind-try /dev/input' "$STRICT_LOG"
+        assert_false "e2e strict rootfs cuts GPU" grep -Fq -- '--dev-bind-try /dev/dri' "$STRICT_LOG"
+        assert_false "e2e strict rootfs cuts framebuffer" grep -Fq -- '--dev-bind-try /dev/fb0' "$STRICT_LOG"
+        assert_false "e2e strict rootfs cuts custom binds" grep -Fq -- "$STRICT_CUSTOM" "$STRICT_LOG"
+        assert_false "e2e strict rootfs cuts X11" grep -Fq -- 'ULPM_HOST_DISPLAY' "$STRICT_LOG"
+        assert_true "e2e strict rootfs keeps Wayland" grep -Fq -- 'ULPM_HOST_WAYLAND_DISPLAY' "$STRICT_LOG"
+
+        # D-Bus fail-closed: no proxy means no bus unless explicitly unfiltered.
+        DBUS_STAGE="$E2E_DIR/stage-dbus"
+        DBUS_PKG="$E2E_DIR/dbus-1.0.0.lpk"
+        DBUS_RUN="$E2E_DIR/dbus-run"
+        mkdir -p "$DBUS_STAGE/meta" "$DBUS_STAGE/bin" "$DBUS_RUN"
+        printf '#!/bin/sh\nexit 0\n' > "$DBUS_STAGE/bin/demo"
+        chmod 755 "$DBUS_STAGE/bin/demo"
+        DBUS_MANIFEST='{"id":"io.lpk.dbus-e2e","name":"dbus-e2e","version":"1.0.0","arch":"all","exec":"bin/demo","permissions":{"gui":true,"dbus":{"session":{"talk":["org.example.App"]}}}}'
+        printf '%s\n' "$DBUS_MANIFEST" > "$DBUS_STAGE/meta/manifest.json"
+        mksquashfs "$DBUS_STAGE" "$DBUS_PKG" -noappend -quiet >/dev/null
+        cmd_sign "$DBUS_PKG" "$ULPM_KEYS_DIR/e2e-k1.priv" >/dev/null 2>&1
+        DBUS_REQ="$(_ulpm_permissions_normalize "$DBUS_MANIFEST")"
+        DBUS_PUB="$(package_publisher_fingerprint "$DBUS_PKG" 2>/dev/null || true)"
+        _ulpm_consent_write io.lpk.dbus-e2e "$DBUS_REQ" "${DBUS_PUB:-unknown}" "" >/dev/null 2>&1
+
+        if command -v python3 >/dev/null 2>&1; then
+            python3 - "$DBUS_RUN/bus" <<'PY'
+import os, socket, sys
+path = sys.argv[1]
+try:
+    os.unlink(path)
+except FileNotFoundError:
+    pass
+sock = socket.socket(socket.AF_UNIX)
+sock.bind(path)
+sock.close()
+PY
+            # shellcheck disable=SC2329
+            _run_dbus_sandbox() (
+                local log="$1"
+                shift
+                is_proot() { return 1; }
+                can_use_fuse() { return 1; }
+                # shellcheck disable=SC2317
+                command() {
+                    if [[ "$1" == "-v" && "$2" == "xdg-dbus-proxy" ]]; then
+                        return 1
+                    fi
+                    builtin command "$@"
+                }
+                # shellcheck disable=SC2031
+                export PATH="$FAKE_BIN:$PATH"
+                # shellcheck disable=SC2031
+                export ULPM_FAKE_BWRAP_LOG="$log"
+                export XDG_RUNTIME_DIR="$DBUS_RUN"
+                export DBUS_SESSION_BUS_ADDRESS="unix:path=$DBUS_RUN/bus"
+                lpk_run_isolated "$@" "$DBUS_PKG" >/dev/null 2>&1
+            )
+
+            DBUS_LOG1="$E2E_DIR/bwrap-dbus-no-proxy.args"
+            _run_dbus_sandbox "$DBUS_LOG1" || true
+            assert_false "e2e no proxy means no session bus" \
+                grep -Fq -- 'DBUS_SESSION_BUS_ADDRESS' "$DBUS_LOG1"
+
+            DBUS_LOG2="$E2E_DIR/bwrap-dbus-unfiltered.args"
+            ULPM_DBUS_UNFILTERED=1 _run_dbus_sandbox "$DBUS_LOG2" || true
+            assert_true "e2e explicit unfiltered consent allows the bus" \
+                grep -Fq -- 'DBUS_SESSION_BUS_ADDRESS' "$DBUS_LOG2"
+
+            DBUS_LOG3="$E2E_DIR/bwrap-dbus-session-mode.args"
+            ULPM_SESSION_MODE=xephyr _run_dbus_sandbox "$DBUS_LOG3" || true
+            assert_false "e2e session mode alone does not expose the host bus" \
+                grep -Fq -- 'ULPM_HOST_DBUS_ADDRESS' "$DBUS_LOG3"
+
+            DBUS_LOG4="$E2E_DIR/bwrap-dbus-session-unfiltered.args"
+            ULPM_SESSION_MODE=xephyr ULPM_DBUS_UNFILTERED=1 _run_dbus_sandbox "$DBUS_LOG4" || true
+            assert_true "e2e session mode with explicit unfiltered consent exposes host bus" \
+                grep -Fq -- 'ULPM_HOST_DBUS_ADDRESS' "$DBUS_LOG4"
+        else
+            skip "D-Bus integration (python3 unavailable to create a test socket)"
+        fi
 
         if PROOT_TMP_DIR="$E2E_DIR" bash "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P1" \
             > "$E2E_DIR/failclosed.out" 2>&1; then

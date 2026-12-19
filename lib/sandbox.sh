@@ -195,6 +195,75 @@ _ulpm_valid_runtime_component() {
     [[ "$v" =~ ^[A-Za-z0-9_][A-Za-z0-9._+-]*$ ]]
 }
 
+# D-Bus names accepted for xdg-dbus-proxy talk/own rules. A trailing .* is the
+# only wildcard form allowed.
+_ulpm_valid_dbus_rule() {
+    local rule="${1:-}"
+    [[ -n "$rule" && ${#rule} -le 255 ]] || return 1
+    [[ "$rule" != *..* && "$rule" != *$'\n'* && "$rule" != *$'\r'* && "$rule" != *$'\t'* ]] || return 1
+    [[ "$rule" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*(\.[A-Za-z0-9_-]+)*(\.\*)?$ ]]
+}
+
+_ulpm_dbus_rules_valid() {
+    local effective_json="${1:-}" rules rule
+    rules="$(jq -r '.permissions.dbus.session.talk[]?, .permissions.dbus.session.own[]?' \
+        <<< "$effective_json" 2>/dev/null || true)"
+    while IFS= read -r rule; do
+        [[ -n "$rule" ]] || continue
+        _ulpm_valid_dbus_rule "$rule" || return 1
+    done <<< "$rules"
+    return 0
+}
+
+_ulpm_dbus_proxy_args() {
+    local app_id="$1" session_bus="$2" proxy_socket="$3" effective_json="$4"
+    local rule
+    printf '%s\n' xdg-dbus-proxy "$session_bus" "$proxy_socket" --filter
+    case "$app_id" in
+        org.freedesktop*|org.gnome*|org.kde*|org.mpris*|com.canonical*) ;;
+        *) printf '%s\n' "--own=${app_id}.*" ;;
+    esac
+    while IFS= read -r rule; do
+        [[ -n "$rule" ]] && printf '%s\n' "--talk=$rule"
+    done < <(jq -r '.permissions.dbus.session.talk[]?' <<< "$effective_json" 2>/dev/null || true)
+    while IFS= read -r rule; do
+        [[ -n "$rule" ]] && printf '%s\n' "--own=$rule"
+    done < <(jq -r '.permissions.dbus.session.own[]?' <<< "$effective_json" 2>/dev/null || true)
+    printf '%s\n' \
+        '--own=org.mpris.MediaPlayer2.*' \
+        '--talk=org.freedesktop.Notifications' \
+        '--talk=org.freedesktop.ScreenSaver' \
+        '--talk=org.freedesktop.PowerManagement.Inhibit' \
+        '--talk=org.freedesktop.portal.Desktop' \
+        '--talk=org.freedesktop.portal.Documents' \
+        '--talk=org.kde.StatusNotifierWatcher'
+}
+
+# --strict is a capability ceiling: it applies to app and rootfs modes and
+# cannot be widened by consent. GUI remains for Wayland, but X11 is cut.
+_ulpm_apply_strict_ceiling() {
+    local granted="${1:-}"
+    jq -c '
+        .network = false
+        | .gpu = false
+        | .audio = false
+        | .devices.dri = false
+        | .devices.input = false
+        | .devices.hidraw = false
+        | .devices.usb = false
+        | .devices.kvm = false
+        | .devices.framebuffer = false
+        | .filesystem.home = "isolated"
+        | .filesystem.downloads = "none"
+        | .filesystem.removable = "none"
+        | .filesystem.custom = []
+        | .dbus.system = false
+        | .dbus.session.talk = []
+        | .dbus.session.own = []
+        | .ipc.shared_memory = false
+    ' <<< "$granted"
+}
+
 session_bus_socket() {
     local run_user_dir="$1"
     local addr="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$run_user_dir/bus}"
@@ -222,27 +291,30 @@ _ulpm_bind_gui_sockets() {
     local mode="$1"
     local run_user_dir="$2"
     local -n _bw="$3"
+    local allow_x11="${4:-true}"
 
     # Writable /tmp/.X11-unix for Xephyr.
     # - rootfs : /tmp == $app_data_dir/tmp, mkdir done host-side before the call
     # - isolated : /tmp == tmpfs, --dir creates the directory inside the tmpfs
-    if [[ "$mode" == "isolated" ]]; then
+    if [[ "$allow_x11" == "true" ]] && [[ "$mode" == "isolated" ]]; then
         _bw+=(--dir /tmp/.X11-unix)
     fi
 
-    # All host X11 sockets as read-only (X0..Xn).
-    # Important: on a pure Wayland host, DISPLAY may be empty while
-    # XWayland still exposes X0.
-    shopt -s nullglob
-    local xsock
-    for xsock in /tmp/.X11-unix/X*; do
-        [[ -S "$xsock" ]] && _bw+=(--ro-bind-try "$xsock" "$xsock")
-    done
-    shopt -u nullglob
+    if [[ "$allow_x11" == "true" ]]; then
+        # All host X11 sockets as read-only (X0..Xn).
+        # Important: on a pure Wayland host, DISPLAY may be empty while
+        # XWayland still exposes X0.
+        shopt -s nullglob
+        local xsock
+        for xsock in /tmp/.X11-unix/X*; do
+            [[ -S "$xsock" ]] && _bw+=(--ro-bind-try "$xsock" "$xsock")
+        done
+        shopt -u nullglob
 
-    # Xauthority (needed by Xephyr to authenticate on the host)
-    local xauth_file="${XAUTHORITY:-$HOME/.Xauthority}"
-    [[ -f "$xauth_file" ]] && _bw+=(--ro-bind-try "$xauth_file" "$xauth_file")
+        # Xauthority (needed by Xephyr to authenticate on the host)
+        local xauth_file="${XAUTHORITY:-$HOME/.Xauthority}"
+        [[ -f "$xauth_file" ]] && _bw+=(--ro-bind-try "$xauth_file" "$xauth_file")
+    fi
 
     # Host Wayland socket, bound unconditionally if it exists
     if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
@@ -256,7 +328,9 @@ _ulpm_bind_gui_sockets() {
     fi
 
     # Host context exposed to launch.sh
-    [[ -n "${DISPLAY:-}" ]] && _bw+=(--setenv ULPM_HOST_DISPLAY "$DISPLAY")
+    if [[ "$allow_x11" == "true" && -n "${DISPLAY:-}" ]]; then
+        _bw+=(--setenv ULPM_HOST_DISPLAY "$DISPLAY")
+    fi
     [[ -n "${WAYLAND_DISPLAY:-}" ]] && \
         _bw+=(--setenv ULPM_HOST_WAYLAND_DISPLAY "$WAYLAND_DISPLAY")
     _bw+=(--setenv ULPM_HOST_XDG_RUNTIME_DIR "$run_user_dir")
@@ -429,7 +503,7 @@ _ulpm_host_exposure_args() {
 }
 
 lpk_run_rootfs() {
-    # 11 positionals + "$@": granted permission JSON is the 11th argument.
+    # 12 positionals + "$@": granted JSON (11th), strict ceiling flag (12th).
     local mnt_dir="$1"
     local app_id="$2"
     local exec_bin="$3"
@@ -441,7 +515,8 @@ lpk_run_rootfs() {
     local disable_input="${9:-false}"
     local custom_binds_ref="${10:-}"
     local granted_json="${11:-}"
-    shift 11 2>/dev/null || shift $#
+    local strict_mode="${12:-0}"
+    shift 12 2>/dev/null || shift $#
 
     [[ -n "$granted_json" ]] || granted_json="$(_ulpm_permissions_minimal)"
     jq -e 'type == "object"' <<< "$granted_json" >/dev/null 2>&1 || {
@@ -450,7 +525,7 @@ lpk_run_rootfs() {
     }
 
     local -a cbinds=()
-    if [[ -n "$custom_binds_ref" ]]; then
+    if [[ -n "$custom_binds_ref" && "$strict_mode" != 1 ]]; then
         local -n _bind_source="$custom_binds_ref"
         cbinds=("${_bind_source[@]}")
     fi
@@ -492,7 +567,7 @@ lpk_run_rootfs() {
 
     # /tmp/.X11-unix created on the host side (bound to /tmp) so Xephyr can
     # create its socket there
-    if [[ "$disable_gui" != "true" ]]; then
+    if [[ "$disable_gui" != "true" && "$strict_mode" != 1 ]]; then
         mkdir -p "$app_data_dir/tmp/.X11-unix" 2>/dev/null || true
     fi
 
@@ -658,7 +733,9 @@ lpk_run_rootfs() {
     # [ULPM v6.1] GUI: all X11 sockets, writable /tmp/.X11-unix, Wayland,
     # ULPM_HOST_* — required for Xephyr / gamescope / etc.
     if [[ "$disable_gui" != "true" ]]; then
-        _ulpm_bind_gui_sockets rootfs "$run_user_dir" bwrap_args
+        local x11_allowed=true
+        [[ "$strict_mode" == 1 ]] && x11_allowed=false
+        _ulpm_bind_gui_sockets rootfs "$run_user_dir" bwrap_args "$x11_allowed"
     fi
 
     local b
@@ -684,6 +761,9 @@ lpk_run_rootfs() {
     local env_var
     for env_var in "${ENV_WHITELIST[@]}"; do
         if [[ "$disable_gui" == "true" ]] && [[ "$env_var" =~ (DISPLAY|WAYLAND) ]]; then
+            continue
+        fi
+        if [[ "$strict_mode" == 1 ]] && [[ "$env_var" =~ ^(DISPLAY|XAUTHORITY)$ ]]; then
             continue
         fi
         if [[ -n "${!env_var:-}" ]]; then
@@ -758,6 +838,11 @@ lpk_run_isolated() {
                 ;;
             --no-input)
                 cli_no_input=true
+                shift
+                ;;
+            --dbus-unfiltered)
+                ULPM_DBUS_UNFILTERED=1
+                export ULPM_DBUS_UNFILTERED
                 shift
                 ;;
             --session-mode)
@@ -962,12 +1047,18 @@ lpk_run_isolated() {
     }
 
     # CLI kill switches can only reduce the consented set.
-    local reductions='.'
-    if [[ "$cli_profile" == "strict" ]]; then
-        reductions+=' | .network=false | .gpu=false | .devices.dri=false | .devices.input=false'
-        reductions+=' | .devices.framebuffer=false | .ipc.shared_memory=false | .dbus.system=false'
-        reductions+=' | .filesystem.home="isolated" | .filesystem.downloads="none" | .filesystem.removable="none"'
+    local strict_flag=0
+    [[ "$cli_profile" == "strict" ]] && strict_flag=1
+    if (( strict_flag )); then
+        granted_json="$(_ulpm_apply_strict_ceiling "$granted_json")" || {
+            error "Could not apply the --strict capability ceiling."
+            _cleanup_sandbox_instance
+            trap - EXIT
+            return 1
+        }
+        custom_binds=()
     fi
+    local reductions='.'
     [[ "$cli_force_offline" == "true" ]] && reductions+=' | .network=false'
     [[ "$cli_no_gpu" == "true" ]] && reductions+=' | .gpu=false | .devices.dri=false'
     [[ "$cli_no_audio" == "true" ]] && reductions+=' | .audio=false'
@@ -985,7 +1076,7 @@ lpk_run_isolated() {
     if lpk_is_rootfs "$mnt_dir" "$manifest_file"; then
         local rootfs_rc=0
         lpk_run_rootfs "$mnt_dir" "$app_id" "$exec_bin" "$cli_force_offline" "$(jq -r '.network' <<< "$granted_json")" \
-            "$cli_no_gpu" "$cli_no_audio" "$cli_no_gui" "$cli_no_input" custom_binds "$granted_json" "$@" || rootfs_rc=$?
+            "$cli_no_gpu" "$cli_no_audio" "$cli_no_gui" "$cli_no_input" custom_binds "$granted_json" "$strict_flag" "$@" || rootfs_rc=$?
         _cleanup_sandbox_instance
         trap - EXIT
         return "$rootfs_rc"
@@ -1364,56 +1455,57 @@ EOF
     # [ULPM v6.1] GUI: multiple X11 sockets, writable /tmp/.X11-unix, Wayland,
     # ULPM_HOST_* — factored into _ulpm_bind_gui_sockets.
     if [[ "$allow_gui" == "true" ]]; then
-        _ulpm_bind_gui_sockets isolated "$run_user_dir" bwrap_args
+        local x11_allowed=true
+        (( strict_flag )) && x11_allowed=false
+        _ulpm_bind_gui_sockets isolated "$run_user_dir" bwrap_args "$x11_allowed"
     fi
 
-    # D-Bus: filtered proxy by default. In session mode we SKIP the proxy
-    # (launch.sh creates its own bus via dbus-run-session) and expose the
-    # host bus read-only at a distinct path for optional use.
+    # D-Bus: filtered proxy only. Without a proxy there is no session bus
+    # unless the user explicitly asks for unfiltered access. --strict cuts it.
     local session_bus
-    if [[ -z "${ULPM_SESSION_MODE:-}" ]] && \
-       [[ "$allow_gui" == "true" ]] && \
+    local unfiltered=false
+    [[ "${ULPM_DBUS_UNFILTERED:-0}" == "1" ]] && unfiltered=true
+    (( strict_flag )) && unfiltered=false
+
+    if (( strict_flag == 0 )) && [[ "$allow_gui" == "true" ]] && \
        session_bus="$(session_bus_socket "$run_user_dir")"; then
-        if command -v xdg-dbus-proxy >/dev/null 2>&1; then
+        if [[ -n "${ULPM_SESSION_MODE:-}" ]]; then
+            # The session launches its own bus; expose the host bus only when
+            # the user explicitly consented to unfiltered access.
+            if [[ "$unfiltered" == "true" ]]; then
+                bwrap_args+=(
+                    --bind-try "$session_bus" "$run_user_dir/host-bus"
+                    --setenv ULPM_HOST_DBUS_ADDRESS "unix:path=$run_user_dir/host-bus"
+                )
+            fi
+        elif ! _ulpm_dbus_rules_valid "$effective_json"; then
+            error "Invalid D-Bus talk/own rule in the manifest; refusing the session bus."
+            _cleanup_sandbox_instance
+            trap - EXIT
+            return 1
+        elif command -v xdg-dbus-proxy >/dev/null 2>&1; then
             dbus_proxy_dir="$(mktemp -d "$cache_dir/dbus_proxy_${instance_id}.XXXXXX")"
             local proxy_socket="$dbus_proxy_dir/bus"
-            local proxy_args=(xdg-dbus-proxy "$session_bus" "$proxy_socket" --filter)
-
-            case "$app_id" in
-                org.freedesktop*|org.gnome*|org.kde*|org.mpris*|com.canonical*)
-                    warn "App id '$app_id' collides with system D-Bus namespace: automatic --own omitted."
-                    ;;
-                *) proxy_args+=(--own="${app_id}.*") ;;
-            esac
-
-            local talk_rules own_rules rule
-            talk_rules="$(jq -r '.permissions.dbus.session.talk[]?' <<< "$effective_json" 2>/dev/null || true)"
-            if [[ -n "$talk_rules" ]]; then
-                while IFS= read -r rule; do
-                    [[ -n "$rule" ]] && proxy_args+=(--talk="$rule")
-                done <<< "$talk_rules"
-            fi
-
-            own_rules="$(jq -r '.permissions.dbus.session.own[]?' <<< "$effective_json" 2>/dev/null || true)"
-            if [[ -n "$own_rules" ]]; then
-                while IFS= read -r rule; do
-                    [[ -n "$rule" ]] && proxy_args+=(--own="$rule")
-                done <<< "$own_rules"
-            fi
-
-            proxy_args+=(
-                --own='org.mpris.MediaPlayer2.*'
-                --talk=org.freedesktop.Notifications
-                --talk=org.freedesktop.ScreenSaver
-                --talk=org.freedesktop.PowerManagement.Inhibit
-                --talk=org.freedesktop.portal.Desktop
-                --talk=org.freedesktop.portal.Documents
-                --talk=org.kde.StatusNotifierWatcher
-            )
+            local -a proxy_args=()
+            mapfile -t proxy_args < <(_ulpm_dbus_proxy_args "$app_id" "$session_bus" "$proxy_socket" "$effective_json")
 
             if [[ -n "${ULPM_DBUS_EXTRA:-}" ]]; then
-                # shellcheck disable=SC2206
-                proxy_args+=($ULPM_DBUS_EXTRA)
+                local extra
+                for extra in $ULPM_DBUS_EXTRA; do
+                    case "$extra" in
+                        --talk=*|--own=*)
+                            _ulpm_valid_dbus_rule "${extra#*=}" || {
+                                error "Invalid rule in ULPM_DBUS_EXTRA: $extra"
+                                return 1
+                            }
+                            proxy_args+=("$extra")
+                            ;;
+                        *)
+                            error "Unsupported ULPM_DBUS_EXTRA argument: $extra"
+                            return 1
+                            ;;
+                    esac
+                done
             fi
 
             "${proxy_args[@]}" &
@@ -1434,30 +1526,27 @@ EOF
                     --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=$run_user_dir/bus"
                 )
             else
-                warn "Failed to initialize filtered D-Bus proxy; falling back to direct socket."
                 kill "$dbus_pid" 2>/dev/null || true
                 wait "$dbus_pid" 2>/dev/null || true
                 dbus_pid=""
-                bwrap_args+=(
-                    --bind-try "$session_bus" "$run_user_dir/bus"
-                    --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=$run_user_dir/bus"
-                )
+                if [[ "$unfiltered" == "true" ]]; then
+                    warn "Filtered D-Bus proxy failed; using explicitly allowed unfiltered bus."
+                    bwrap_args+=(
+                        --bind-try "$session_bus" "$run_user_dir/bus"
+                        --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=$run_user_dir/bus"
+                    )
+                else
+                    warn "Filtered D-Bus proxy failed; running without a session bus."
+                fi
             fi
-        else
+        elif [[ "$unfiltered" == "true" ]]; then
             bwrap_args+=(
                 --bind-try "$session_bus" "$run_user_dir/bus"
                 --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=$run_user_dir/bus"
             )
+        else
+            warn "xdg-dbus-proxy is not installed; running without a session bus (ULPM_DBUS_UNFILTERED=1 explicitly allows unfiltered access)."
         fi
-    elif [[ -n "${ULPM_SESSION_MODE:-}" ]] && \
-         [[ "$allow_gui" == "true" ]] && \
-         session_bus="$(session_bus_socket "$run_user_dir")"; then
-        # [ULPM v6.1] Session mode: no proxy, host bus read-only at a distinct
-        # path so dbus-run-session can create its own bus.
-        bwrap_args+=(
-            --bind-try "$session_bus" "$run_user_dir/host-bus"
-            --setenv ULPM_HOST_DBUS_ADDRESS "unix:path=$run_user_dir/host-bus"
-        )
     fi
 
     for b in "${custom_binds[@]}"; do
@@ -1483,6 +1572,9 @@ EOF
 
     for env_var in "${ENV_WHITELIST[@]}"; do
         if [[ "$allow_gui" != "true" ]] && [[ "$env_var" =~ (DISPLAY|WAYLAND) ]]; then
+            continue
+        fi
+        if (( strict_flag )) && [[ "$env_var" =~ ^(DISPLAY|XAUTHORITY)$ ]]; then
             continue
         fi
         if [[ -n "${!env_var:-}" ]]; then

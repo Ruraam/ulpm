@@ -133,12 +133,12 @@ SANDBOX profiles:
 
 | Profile | Effect |
 | :--- | :--- |
-| default | Manifest-driven |
-| `--gaming` | GPU, input, hidraw, USB, audio |
-| `--strict` | No network/GPU/input, isolated home, seccomp filter |
-| `--desktop` | GUI, GPU, audio |
+| default | Consented manifest permissions |
+| `--gaming` | Named `gaming` compatibility profile (GPU, input, hidraw, USB, audio) |
+| `--strict` | Ceiling: no network, D-Bus, audio, input, GPU, media, shared memory or custom binds; X11 off, Wayland allowed |
+| `--desktop` | Named `desktop-compat` profile (GUI, GPU, audio, input) |
 
-Rootfs packages use a separate path that mounts the image as `/` and provides container-like startup.
+Rootfs packages use a separate path that mounts the image as `/` and provides container-like startup. `--strict` is applied to the granted set before either path.
 
 Shared runtimes are resolved by the four-axis matrix `id/version/arch/abi` under `~/.local/share/ulpm/runtimes`.
 
