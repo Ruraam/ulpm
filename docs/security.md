@@ -217,7 +217,7 @@ When `xdg-dbus-proxy` is available:
 - Names in `permissions.dbus.session.own` may be owned.
 - The proxy socket replaces the session bus in the sandbox.
 
-When the proxy is unavailable, ULPM binds the session bus socket directly. This gives the application broad session-bus access. Install `xdg-dbus-proxy` for meaningful filtering.
+When the proxy is unavailable, there is no session bus unless the user explicitly opts in with `--dbus-unfiltered` or `ULPM_DBUS_UNFILTERED=1`. A manifest cannot select that mode itself, and invalid manifest `talk`/`own` rules abort the run rather than widening access. `--strict` removes the session bus entirely.
 
 The system bus socket is bind-mounted only when `permissions.dbus.system` is granted. System services still enforce their own PolicyKit and D-Bus policies; the sandbox does not grant additional system privileges.
 
@@ -239,13 +239,13 @@ Electron/Chromium applications are started with their internal sandbox disabled 
 
 ## Seccomp
 
-`--strict` applies an optional precompiled BPF filter:
+ULPM does not ship a precompiled BPF filter. `--strict` applies one only if you provide it:
 
 ```text
 ~/.config/ulpm/seccomp/default.bpf
 ```
 
-Override with `ULPM_SECCOMP_FILTER`. ULPM does not ship a default filter; without a readable filter, strict mode still disables network/GPU/input and isolates home.
+Override with `ULPM_SECCOMP_FILTER`. Without a readable filter, no seccomp filter is applied; `--strict` still enforces its full capability ceiling (no network, D-Bus, audio, input, GPU, media, shared memory or custom binds, X11 off, Wayland allowed).
 
 ## Secrets
 
@@ -253,7 +253,8 @@ Override with `ULPM_SECCOMP_FILTER`. ULPM does not ship a default filter; withou
 - `installed.db` and private keys are mode `0600`.
 - Key and trust directories are mode `0700`.
 - `GITHUB_TOKEN` is read from the environment or `ulpm.conf`.
-- Tokens are passed to `curl` through a private config file, not on the command line.
+- GitHub credentials are only attached to HTTPS GitHub hosts (and `*.githubusercontent.com`). Redirects are followed one hop at a time, so a redirect to another host is requested without the credential. Tokens are passed to `curl` through a private config file, not on the command line.
+- `ulrm` uses ephemeral git configuration from the environment for GitHub pushes. It never writes the token into `.git/config`, git arguments or logs, and it resets a token-bearing remote URL left by older versions.
 - Application sandboxes do not inherit tokens or arbitrary environment variables.
 
 ## Recommendations
@@ -262,7 +263,7 @@ Override with `ULPM_SECCOMP_FILTER`. ULPM does not ship a default filter; withou
 2. Distribute publisher keys through a separate trusted channel.
 3. Use one release key per publisher and keep it offline.
 4. Serve repositories over HTTPS.
-5. Install `xdg-dbus-proxy`, `bubblewrap` and a seccomp profile.
+5. Install `xdg-dbus-proxy` and `bubblewrap`; optionally provide a seccomp profile.
 6. Prefer Wayland over X11 for graphical applications.
 7. Review `ulpm permissions <app>` after installing.
 8. Use `--offline` for applications that do not need the network.

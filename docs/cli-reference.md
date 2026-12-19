@@ -153,7 +153,8 @@ The target is resolved and signature-checked before execution. Without a working
 | `--gaming` | Select the named `gaming` compatibility profile (consented as part of the request) |
 | `--desktop` | Select the named `desktop-compat` compatibility profile |
 | `--compat <profile>` | Select a named compatibility profile explicitly |
-| `--strict` | Reduce the granted set: no network, GPU/DRI, input, Downloads or removable media; isolate `$HOME`; use the seccomp filter if configured |
+| `--strict` | Capability ceiling for app and rootfs: no network, session or system D-Bus, audio, input, GPU/DRI, media, shared `/dev/shm`, custom binds or framebuffer; home isolated, Downloads off; X11 off, Wayland allowed. Seccomp is applied only if you provide a filter |
+| `--dbus-unfiltered` | Explicitly allow an unfiltered session bus when no proxy is available; ignored under `--strict` |
 | `--offline`, `--no-net` | Disable network access |
 | `--net` | Keep network access enabled (cannot exceed what was requested and granted) |
 | `--no-gpu` | Disable GPU and `/dev/dri` access |
@@ -180,9 +181,9 @@ Sources:
 
 - `https://` or `http://` URL
 - Local `.lpk` path or `file://` URL
-- `owner/repo` or `owner/repo@tag` (selects a `.lpk` release asset for the host architecture)
+- `owner/repo` or `owner/repo@tag` (selects a `.lpk` release asset for the host architecture; a release without a matching or universal asset is an error)
 
-The package is copied to `/dev/shm` when at least 256 MiB is free, otherwise to `$XDG_RUNTIME_DIR` or the ULPM cache. It is removed on exit with `shred` when available. Sandbox flags are the same as `run`.
+The GitHub token is only attached to HTTPS GitHub hosts, and each redirect is re-evaluated: a redirect to another host drops the credential. The package is copied to `/dev/shm` when at least 256 MiB is free, otherwise to `$XDG_RUNTIME_DIR` or the ULPM cache. It is removed on exit with `shred` when available. Sandbox flags are the same as `run`.
 
 ### `override`
 
