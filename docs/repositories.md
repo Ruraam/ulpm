@@ -15,6 +15,16 @@ repository/
 
 The index lists packages by ID and architecture and includes each package's SHA-256. The signature is a detached Ed25519 signature over `index.json`.
 
+The index also carries:
+
+- `generated`: mandatory creation timestamp.
+- `sequence`: monotone generation number, incremented by `ulpm repo index`.
+- `expires` (optional): explicit expiry timestamp. Without it, indexes older than `ULPM_INDEX_MAX_AGE_DAYS` (default 30) are refused.
+- `base_url` (optional): signed download base. Otherwise ULPM uses the repository URL pinned in local configuration, never an unsigned cache file.
+- `revocations`: signed key fingerprints and package versions to refuse.
+
+A valid signature is not enough: an old signed index is rejected by the sequence check, and an expired index is refused by default.
+
 ## Create a repository
 
 ### 1. Create a publisher key
@@ -59,6 +69,9 @@ Rules:
 - Invalid or unreadable LPKs are skipped with a warning.
 - The index must contain one version per `id|arch`.
 - Packages are sorted by `id` and `arch` for deterministic output.
+- Each rebuild increments `sequence` from the previous `index.json` (starting at 1). Keep the previous index: losing it restarts at 1 and clients that stored a higher sequence will reject the repository until re-added.
+- `ULPM_REPO_BASE_URL` adds a signed `base_url`; `ULPM_REPO_INDEX_EXPIRES` adds a signed `expires`.
+- A `revocations.json` file in the package directory is embedded in the signed index.
 - The public key used to verify the repository must be distributed separately.
 
 Copy the public key into the repository directory for convenience:
@@ -85,9 +98,9 @@ What `repo add` does:
 1. Validates the repository name and Ed25519 public key.
 2. Stores the public key at `~/.config/ulpm/repos/<name>.pub`.
 3. Records its SHA-256 fingerprint in `~/.config/ulpm/repos/<name>.json`.
-4. Downloads and verifies `index.json` and `index.json.sig`.
+4. Downloads and verifies `index.json` and `index.json.sig` (signature, schema, freshness, sequence).
 5. Adds the publisher key to the LPK trust store.
-6. Updates the cached index.
+6. Updates the cached index and records its sequence.
 
 A repository name must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` and cannot contain `..`.
 
@@ -96,12 +109,51 @@ A repository name must match `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` and cannot contai
 | URL form | Supported |
 | :--- | :---: |
 | `https://...` | Yes |
-| `http://...` | Yes (not recommended) |
+| `http://...` | Only with explicit `--allow-http` per repository |
 | Absolute local directory | Yes |
 | `./relative` or `../relative` | Yes |
 | `file://...` | Yes |
 
-Local repositories must already contain `index.json` and `index.json.sig`. Missing files cause `repo add` to fail.
+Plain HTTP is refused unless the repository is added with:
+
+```bash
+ulpm repo add myrepo http://repo.example.com/ulpm ./release_key.pub --allow-http
+```
+
+The opt-in is stored per repository and a warning is printed. Local repositories must already contain `index.json` and `index.json.sig`. Missing files cause `repo add` to fail.
+
+### Anti-replay and freshness
+
+ULPM stores the last accepted `sequence` and index SHA-256 in the repository configuration. On every verify:
+
+- a lower sequence is rejected as a possible replay;
+- an equal sequence is accepted only with identical index bytes;
+- an index without a sequence is rejected. One-time migration for an existing repository:
+
+```bash
+ulpm repo update <name> --adopt-legacy-index
+```
+
+This explicitly pins the current index as the baseline. Without it, old indexes are never accepted silently.
+
+An index whose `generated` timestamp is in the future, older than the maximum age, or past its `expires` timestamp is refused.
+
+### Revocation
+
+Signed indexes may contain:
+
+```json
+{
+  "revocations": {
+    "keys": ["<sha256 fingerprint>"],
+    "packages": [{"id": "io.lpk.example", "version": "1.0.0", "arch": "all"}]
+  }
+}
+```
+
+Revocations are merged into `~/.config/ulpm/revoked.json` (mode `0600`) and are monotone: a later index that omits an entry does not un-revoke it, and replaying an older index is rejected by the sequence check. Installing or running a revoked key/version is refused. Already installed applications are not silently removed; their updates are blocked with an explicit message.
+
+`repo remove` also revokes the trusted key copy it added, unless the same key is still used by another configured repository or exists as a personal key; in those cases it says what remains trusted.
 
 ## Manage repositories
 
@@ -116,10 +168,10 @@ ulpm repo search <query>
 ulpm repo install <app-id> [repository]
 ```
 
-- `update` fetches and verifies indexes for enabled repositories. A failed repository keeps its previous cached index.
-- `verify` re-checks cached indexes against pinned keys.
+- `update` fetches and verifies indexes for enabled repositories. A failed repository keeps its previous cached index. `--adopt-legacy-index` is the explicit one-time migration for indexes without a sequence.
+- `verify` re-checks cached indexes against pinned keys, freshness and sequence.
 - `enable`/`disable` toggle participation in updates, searches, installs and upgrades.
-- `remove` deletes the configuration, pinned key and cached index.
+- `remove` deletes the configuration, pinned key and cached index, and revokes the trusted key copy it added (reporting anything that remains trusted).
 - `search` refreshes indexes and searches cached metadata.
 - `install` delegates to the transaction engine.
 
@@ -201,8 +253,9 @@ Requirements:
 
 - `index.json` and `index.json.sig` must be served unchanged.
 - Package filenames must match the `file` field in the index.
-- HTTPS is strongly recommended.
+- HTTPS is the default for remote repositories. HTTP requires an explicit per-repository `--allow-http` opt-in and a warning.
 - Do not rewrite or compress `index.json` in a way that changes its bytes.
+- Keep `index.json` fresh: clients reject expired or stale indexes and replayed sequences.
 
 GitHub Pages works well: put the repository contents on a branch or in `/docs`, and use:
 
@@ -272,7 +325,11 @@ A repository is just static files. For private HTTPS access, use your web server
 | `Repository index, signature, or pinned key missing` | Files absent or wrong URL |
 | `Pinned repository key fingerprint mismatch` | Key changed without re-adding the repository |
 | `Repository index signature verification failed` | `index.json` was modified after signing |
-| `Repository index schema invalid` | Wrong format, duplicate `id|arch`, invalid fields |
+| `Repository index schema invalid` | Wrong format, duplicate `id|arch`, invalid fields, missing `generated` |
+| `index has no sequence number` | Legacy index: run `ulpm repo update <name> --adopt-legacy-index` once |
+| `index sequence ... older` / `reuses sequence` | Replayed or non-monotone index; re-publish a newer sequence |
+| `index expired` / `older than ... day(s)` | Rebuild and publish a fresh signed index |
+| `publisher key is revoked` / `version is revoked` | The signed index revoked this key or package version |
 | `Could not update repository` | Network error; previous cached index is retained |
 | `No matching packages found` | No enabled index contains the package |
 

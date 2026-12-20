@@ -202,6 +202,33 @@ _ulpm_resolve_bind_source() {
 }
 
 # ------------------------------------------------------------------------------
+# Revocation store (monotone; signed index revocations are merged by repo)
+# ------------------------------------------------------------------------------
+
+_repo_revocations_file() {
+    printf '%s/revoked.json\n' "${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}"
+}
+
+_ulpm_key_is_revoked() {
+    local fp="${1:-}" file
+    [[ -n "$fp" ]] || return 1
+    file="$(_repo_revocations_file)"
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    jq -e --arg fp "$fp" '(.keys // []) | index($fp) != null' "$file" >/dev/null 2>&1
+}
+
+_ulpm_package_is_revoked() {
+    local id="${1:-}" version="${2:-}" arch="${3:-all}" file
+    [[ -n "$id" && -n "$version" ]] || return 1
+    file="$(_repo_revocations_file)"
+    [[ -f "$file" && ! -L "$file" ]] || return 1
+    jq -e --arg id "$id" --arg v "$version" --arg a "$arch" '
+        (.packages // []) | any(.[]; .id == $id and .version == $v
+            and ((.arch // "all") == $a or (.arch // "all") == "all"))
+    ' "$file" >/dev/null 2>&1
+}
+
+# ------------------------------------------------------------------------------
 # Consent records: ~/.config/ulpm/consents/<app_id>.json
 # ------------------------------------------------------------------------------
 

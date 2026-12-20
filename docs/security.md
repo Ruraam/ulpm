@@ -103,11 +103,17 @@ An `app_id` belongs to the publisher that installed it first. `installed.db` sto
   - The pinned key file bytes and fingerprint
   - The detached signature over `index.json`
   - The index schema and package metadata
+  - The mandatory `generated` timestamp, expiry/maximum age and monotone `sequence`
+  - That a lower sequence, or an equal sequence with different bytes, is not a replay
+- Signed revocations for publisher keys and exact package versions are merged into a monotone local store.
 - Downloads are checked against the SHA-256 in the index.
 - The downloaded manifest's ID and version must match the index entry.
 - The package signature is verified before commit.
-- HTTPS is recommended; HTTP and local paths are supported but reduce transport guarantees.
+- Index and signature are published as one generation; a crash keeps the previous generation recoverable.
+- The download base URL comes from the signed index or the locally pinned repository URL, never an unsigned cache file.
+- HTTPS is required for remote repositories unless HTTP is explicitly opted into per repository with `--allow-http`.
 - A failed update keeps the previous verified cached index.
+- `repo remove` revokes the trusted key copy it added, or reports what remains trusted.
 
 ## Installation pipeline
 

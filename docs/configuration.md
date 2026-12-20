@@ -107,9 +107,9 @@ Each retained package has a JSON sidecar:
 ```text
 ~/.config/ulpm/repos/<name>.json
 ~/.config/ulpm/repos/<name>.pub
+~/.config/ulpm/revoked.json
 ~/.cache/ulpm/repos/<name>/index.json
 ~/.cache/ulpm/repos/<name>/index.json.sig
-~/.cache/ulpm/repos/<name>/base-url
 ```
 
 `<name>.json`:
@@ -120,11 +120,14 @@ Each retained package has a JSON sidecar:
   "name": "myrepo",
   "url": "https://repo.example.com/ulpm",
   "key_fingerprint_sha256": "64 lowercase hex characters",
-  "enabled": true
+  "enabled": true,
+  "allow_insecure_http": false,
+  "last_sequence": 12,
+  "last_index_sha256": "64 lowercase hex characters"
 }
 ```
 
-The configuration is mode `0600`. The public key is mode `0644`. The pinned fingerprint is checked on every update and search.
+The configuration is mode `0600`. The public key is mode `0644`. The pinned fingerprint, freshness, sequence and index hash are checked on every update and search. `revoked.json` (mode `0600`) accumulates signed key/package revocations and is monotone.
 
 ### Repository index
 
@@ -134,6 +137,12 @@ The configuration is mode `0600`. The public key is mode `0644`. The pinned fing
 {
   "format": "ulpm-repository-v1",
   "generated": "2026-10-19T12:00:00Z",
+  "sequence": 12,
+  "base_url": "https://repo.example.com/ulpm",
+  "revocations": {
+    "keys": [],
+    "packages": []
+  },
   "packages": [
     {
       "id": "io.lpk.example",
@@ -155,6 +164,11 @@ The configuration is mode `0600`. The public key is mode `0644`. The pinned fing
 Rules enforced by `ulpm repo index` and `ulpm repo update`:
 
 - `format` must be `ulpm-repository-v1`.
+- `generated` is mandatory; an index without it is rejected.
+- `sequence` is monotone per repository and stored locally; lower or equal-with-different-content is rejected.
+- `expires` is honoured when present; otherwise `ULPM_INDEX_MAX_AGE_DAYS` applies.
+- `base_url`, when present, is signed and preferred over the locally pinned repository URL.
+- `revocations.keys` and `revocations.packages` are merged into the local revocation store.
 - Packages are unique by `id|arch`.
 - Only one version per app ID and architecture may be published.
 - `file` must end in `.lpk` and must not contain `..`.
@@ -242,6 +256,7 @@ Changing the publisher or widening the requested permissions invalidates the rec
 | `ULPM_SECCOMP_FILTER` | `~/.config/ulpm/seccomp/default.bpf` | Optional seccomp filter applied by `--strict` |
 | `ULPM_DBUS_EXTRA` | unset | Extra validated `xdg-dbus-proxy` `--talk`/`--own` arguments |
 | `ULPM_DBUS_UNFILTERED` | `0` | `1` explicitly allows an unfiltered session bus when no proxy is available (ignored under `--strict`) |
+| `ULPM_INDEX_MAX_AGE_DAYS` | `30` | Maximum age of a repository index when it has no signed `expires` |
 
 ### Build and packaging
 
@@ -251,6 +266,8 @@ Changing the publisher or widening the requested permissions invalidates the rec
 | `ULPM_ZSTD_LEVEL` | `15` | SquashFS zstd level, `1`-`22` |
 | `ULPM_NO_SCAN` | unset | `1` skips ELF library bundling |
 | `SOURCE_DATE_EPOCH` | `0` | Reproducible timestamps for payload and index |
+| `ULPM_REPO_BASE_URL` | unset | Signed `base_url` embedded in a repository index |
+| `ULPM_REPO_INDEX_EXPIRES` | unset | Signed expiry timestamp embedded in a repository index |
 | `ULPM_ALLOW_APPIMAGE_EXEC` | unset | `1` allows executing an AppImage as an extraction fallback |
 
 ### Network and updates

@@ -11,6 +11,21 @@ _repo_config()     { printf '%s/%s.json\n' "$(_repo_root)" "$1"; }
 _repo_key()        { printf '%s/%s.pub\n' "$(_repo_root)" "$1"; }
 _repo_cache()      { printf '%s/%s\n' "$(_repo_cache_root)" "$1"; }
 
+# Download base is the signed index base_url when present, otherwise the
+# repository URL pinned in local configuration. Never an unsigned cache file.
+_repo_base_url_for() {
+    local name="${1:-}" index cfg signed
+    index="$(_repo_cache "$name")/index.json"
+    cfg="$(_repo_config "$name")"
+    signed=""
+    [[ -f "$index" ]] && signed="$(jq -r '.base_url // empty' "$index" 2>/dev/null || true)"
+    if [[ -n "$signed" ]]; then
+        _repo_base_url "$signed"
+        return 0
+    fi
+    jq -r '.url // empty' "$cfg" 2>/dev/null || true
+}
+
 _repo_type_from_url() {
     local u="$1"
     case "$u" in
@@ -108,8 +123,108 @@ repo_download_payload() {
     return 0
 }
 
+_repo_iso_epoch() {
+    date -u -d "$1" +%s 2>/dev/null
+}
+
+_repo_max_index_age() {
+    local days="${ULPM_INDEX_MAX_AGE_DAYS:-30}"
+    [[ "$days" =~ ^[0-9]+$ ]] && (( days > 0 )) || days=30
+    printf '%s\n' "$((days * 86400))"
+}
+
+_repo_check_freshness() {
+    local name="$1" index="$2" generated expires now gen_epoch exp_epoch max_age
+    generated="$(jq -r '.generated // empty' "$index" 2>/dev/null || true)"
+    [[ -n "$generated" ]] || {
+        error "Repository '$name' index has no generated timestamp."
+        return 1
+    }
+    gen_epoch="$(_repo_iso_epoch "$generated")" || {
+        error "Repository '$name' index has an invalid generated timestamp: $generated"
+        return 1
+    }
+    now="$(date +%s)"
+    (( gen_epoch <= now + 300 )) || {
+        error "Repository '$name' index is generated in the future ($generated)."
+        return 1
+    }
+    expires="$(jq -r '.expires // empty' "$index" 2>/dev/null || true)"
+    if [[ -n "$expires" ]]; then
+        exp_epoch="$(_repo_iso_epoch "$expires")" || {
+            error "Repository '$name' index has an invalid expiry timestamp: $expires"
+            return 1
+        }
+        (( now <= exp_epoch )) || {
+            error "Repository '$name' index expired at $expires."
+            return 1
+        }
+    else
+        max_age="$(_repo_max_index_age)"
+        (( now - gen_epoch <= max_age )) || {
+            error "Repository '$name' index is older than $((max_age / 86400)) day(s) (generated $generated)."
+            return 1
+        }
+    fi
+}
+
+_repo_check_sequence() {
+    local name="$1" index="$2" adopt="${3:-0}" cfg seq stored_seq stored_hash current_hash
+    cfg="$(_repo_config "$name")"
+    seq="$(jq -r '.sequence // empty' "$index" 2>/dev/null || true)"
+    current_hash="$(sha256sum "$index" | awk '{print $1}')"
+    stored_seq="$(jq -r '.last_sequence // empty' "$cfg" 2>/dev/null || true)"
+    stored_hash="$(jq -r '.last_index_sha256 // empty' "$cfg" 2>/dev/null || true)"
+
+    if [[ -z "$seq" ]]; then
+        if [[ "$adopt" == 1 && -z "$stored_seq" ]]; then
+            warn "Adopting a legacy index without sequence for repository '$name' (explicit request)."
+            return 0
+        fi
+        error "Repository '$name' index has no sequence number."
+        error "Migration: run 'ulpm repo update $name --adopt-legacy-index' once, or re-add the repository."
+        return 1
+    fi
+    [[ "$seq" =~ ^[0-9]+$ ]] || {
+        error "Repository '$name' index has an invalid sequence: $seq"
+        return 1
+    }
+    [[ -n "$stored_seq" ]] || return 0
+    if (( seq < stored_seq )); then
+        error "Repository '$name' index sequence $seq is older than the stored sequence $stored_seq (possible replay)."
+        return 1
+    fi
+    if (( seq == stored_seq )) && [[ "$current_hash" != "$stored_hash" ]]; then
+        error "Repository '$name' reuses sequence $seq with different content (possible replay)."
+        return 1
+    fi
+    return 0
+}
+
+_ulpm_revocations_merge_index() {
+    local index="$1" file current merged tmp dir
+    file="$(_repo_revocations_file)"
+    dir="$(dirname -- "$file")"
+    mkdir -p -- "$dir" || return 1
+    current='{"keys":[],"packages":[]}'
+    if [[ -e "$file" ]]; then
+        [[ -f "$file" && ! -L "$file" ]] || { error "Refusing unsafe revocation store: $file"; return 1; }
+        current="$(jq -c '.' "$file" 2>/dev/null)" || { error "Corrupted revocation store: $file"; return 1; }
+    fi
+    merged="$(jq -c -s '
+        .[0] as $old | .[1] as $new |
+        {
+          keys: (($old.keys // []) + ($new.keys // []) | unique),
+          packages: (($old.packages // []) + ($new.packages // [])
+                     | unique_by(.id + "|" + .version + "|" + (.arch // "all")))
+        }
+    ' <(printf '%s\n' "$current") <(jq -c '{keys:(.revocations.keys // []), packages:(.revocations.packages // [])}' "$index"))" || return 1
+    durable_write "$file" "$merged" 600 || return 1
+}
+
+
 _repo_verify_index() {
-    local name="$1" index="$2" sig="$3" pub="$4"
+    local name="$1" index="$2" sig="$3" pub="$4" adopt="${5:-0}"
     [[ -f "$index" && -s "$index" && -f "$sig" && -s "$sig" && -f "$pub" && -r "$pub" ]] || {
         error "Repository index, signature, or pinned key missing for '$name'."
         return 1
@@ -149,6 +264,18 @@ _repo_verify_index() {
     jq -e '
         type == "object" and
         .format == "ulpm-repository-v1" and
+        (.generated | type == "string" and length > 0) and
+        ((.sequence // null) == null or
+            (((.sequence | type) == "number") and .sequence >= 0 and ((.sequence | floor) == .sequence))) and
+        ((.expires // null) == null or (.expires | type == "string" and length > 0)) and
+        ((.base_url // null) == null or (.base_url | type == "string" and length > 0)) and
+        ((.revocations // {}) | type == "object") and
+        ((.revocations.keys // []) | type == "array" and
+            all(.[]; type == "string" and test("^[0-9a-f]{64}$"))) and
+        ((.revocations.packages // []) | type == "array" and
+            all(.[]; (.id | type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9._-]*$") and (contains("..") | not))
+                and (.version | type == "string" and length > 0)
+                and ((.arch // "all") | type == "string"))) and
         (.packages | type == "array") and
         (([.packages[] | (.id + "|" + .arch)] | unique | length) == (.packages | length)) and
         all(.packages[];
@@ -174,6 +301,9 @@ _repo_verify_index() {
         error "Repository index schema invalid for '$name'."
         return 1
     }
+
+    _repo_check_freshness "$name" "$index" || return 1
+    _repo_check_sequence "$name" "$index" "$adopt" || return 1
 }
 
 repo_build_and_sign_index() {
@@ -261,15 +391,36 @@ repo_build_and_sign_index() {
         return 1
     fi
 
-    local gen_time
+    local gen_time prev_sequence=0 sequence base_url expires revocations
     if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
         gen_time="$(date -u -d"@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)"
     else
         gen_time="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     fi
+    if [[ -f "$dir/index.json" ]]; then
+        prev_sequence="$(jq -r '.sequence // 0' "$dir/index.json" 2>/dev/null || printf '0')"
+        [[ "$prev_sequence" =~ ^[0-9]+$ ]] || prev_sequence=0
+    fi
+    sequence="$((prev_sequence + 1))"
+    base_url="${ULPM_REPO_BASE_URL:-}"
+    expires="${ULPM_REPO_INDEX_EXPIRES:-}"
+    revocations='{"keys":[],"packages":[]}'
+    if [[ -f "$dir/revocations.json" ]]; then
+        revocations="$(jq -c '.' "$dir/revocations.json" 2>/dev/null)" || {
+            _cleanup_repo_index
+            error "Invalid revocations.json in repository directory."
+            return 1
+        }
+    fi
 
-    if ! jq -nS --arg generated "$gen_time" --argjson packages "$packages" \
-        '{format: "ulpm-repository-v1", generated: $generated, packages: ($packages | sort_by(.id, .arch))}' > "$tmp"; then
+    if ! jq -nS --arg generated "$gen_time" --argjson sequence "$sequence" \
+        --arg base_url "$base_url" --arg expires "$expires" --argjson revocations "$revocations" \
+        --argjson packages "$packages" \
+        '{format: "ulpm-repository-v1", generated: $generated, sequence: $sequence,
+          packages: ($packages | sort_by(.id, .arch))}
+         + (if $expires != "" then {expires: $expires} else {} end)
+         + (if $base_url != "" then {base_url: $base_url} else {} end)
+         + {revocations: $revocations}' > "$tmp"; then
         _cleanup_repo_index
         return 1
     fi
@@ -304,11 +455,7 @@ repo_search_entries() {
 
     for f in "${indexes[@]}"; do
         repo_name_check="$(basename "$(dirname "$f")")"
-        base_url=""
-        if [[ -f "$(dirname "$f")/base-url" ]]; then
-            base_url="$(head -n 1 "$(dirname "$f")/base-url" | tr -d '\r\n')"
-        fi
-        [[ -n "$base_url" ]] || base_url="$(jq -r '.url // empty' "$(_repo_config "$repo_name_check")" 2>/dev/null || true)"
+        base_url="$(_repo_base_url_for "$repo_name_check" 2>/dev/null || true)"
 
         jq -r --arg q "$query" --arg repo "$repo_name_check" --arg base "$base_url" '
             .packages[]
@@ -317,6 +464,52 @@ repo_search_entries() {
             | [.id, .name, .version, (if $base != "" then ($base + "/" + .file) else .file end), $repo] | @tsv
         ' "$f" 2>/dev/null || true
     done
+}
+
+_repo_revoke_trust() {
+    local name="$1" cfg fp other=0 f trusted_dir t fp2 removed=0 personal=0
+    cfg="$(_repo_config "$name")"
+    fp="$(jq -r '.key_fingerprint_sha256 // empty' "$cfg" 2>/dev/null || true)"
+    if [[ -z "$fp" ]]; then
+        info "Repository '$name' had no pinned key fingerprint to revoke."
+        return 0
+    fi
+
+    shopt -s nullglob
+    for f in "$(_repo_root)"/*.json; do
+        [[ "$(basename -- "$f" .json)" == "$name" ]] && continue
+        if [[ "$(jq -r '.key_fingerprint_sha256 // empty' "$f" 2>/dev/null)" == "$fp" ]]; then
+            other=1
+            break
+        fi
+    done
+
+    for f in "${ULPM_KEYS_DIR:-${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}/keys}"/*.pub; do
+        [[ -f "$f" && ! -L "$f" ]] || continue
+        [[ "$(_repo_get_fingerprint "$f")" == "$fp" ]] && personal=1
+    done
+
+    trusted_dir="${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}/trusted_keys"
+    for t in "$trusted_dir"/*.pub; do
+        [[ -f "$t" && ! -L "$t" ]] || continue
+        fp2="$(_repo_get_fingerprint "$t")"
+        if [[ "$fp2" == "$fp" ]]; then
+            rm -f -- "$t" && removed=$((removed + 1))
+        fi
+    done
+    shopt -u nullglob
+    sync_dir "$trusted_dir" 2>/dev/null || true
+
+    if (( other )); then
+        info "Publisher key $fp remains trusted for another configured repository."
+    elif (( personal )); then
+        info "Publisher key $fp also exists as a personal key; the personal copy was kept."
+    fi
+    if (( removed > 0 )); then
+        info "Revoked $removed trusted key copy(ies) added by repository '$name'."
+    elif (( other == 0 && personal == 0 )); then
+        info "No matching trusted key copy remained for repository '$name'."
+    fi
 }
 
 cmd_repo() {
@@ -342,9 +535,10 @@ cmd_repo() {
             done
             ;;
         add)
-            local name="${1:-}" url="${2:-}" pub="${3:-}"
+            local name="${1:-}" url="${2:-}" pub="${3:-}" allow_http=0
+            [[ "${4:-}" == "--allow-http" ]] && allow_http=1
             _repo_name_ok "$name" || {
-                error 'Usage: ulpm repo add <name> <https-url|local-dir> <publisher-public-key.pub>'
+                error 'Usage: ulpm repo add <name> <https-url|local-dir> <publisher-public-key.pub> [--allow-http]'
                 return 2
             }
             [[ -n "$url" && -n "$pub" && -f "$pub" && -r "$pub" ]] || {
@@ -358,7 +552,14 @@ cmd_repo() {
                 }
             fi
             case "$url" in
-                https://*|http://*) ;;
+                https://*) ;;
+                http://*)
+                    if (( allow_http == 0 )); then
+                        error "HTTP repository requires explicit opt-in: ulpm repo add $name $url $pub --allow-http"
+                        return 1
+                    fi
+                    warn "Using plain HTTP for repository '$name' by explicit request; transport is not protected."
+                    ;;
                 /*|./*|../*|file://*)
                     local local_url
                     local_url="$(normalize_target "$url" 2>/dev/null || printf '%s' "${url#file://}")" || return 1
@@ -391,8 +592,11 @@ cmd_repo() {
 
             fingerprint="$(_repo_get_fingerprint "$(_repo_key "$name")")"
 
+            local allow_http_json=false
+            (( allow_http )) && allow_http_json=true
             if ! jq -n --arg name "$name" --arg url "${url%/}" --arg fingerprint "$fingerprint" \
-                '{schema: 1, name: $name, url: $url, key_fingerprint_sha256: $fingerprint, enabled: true}' > "$dest.tmp"; then
+                --argjson http "$allow_http_json" \
+                '{schema: 1, name: $name, url: $url, key_fingerprint_sha256: $fingerprint, enabled: true, allow_insecure_http: $http}' > "$dest.tmp"; then
                 rm -f -- "$dest.tmp" "$(_repo_key "$name")"
                 return 1
             fi
@@ -425,6 +629,7 @@ cmd_repo() {
             cache="$(_repo_cache "$name")"
             root="$(_repo_root)"
             [[ -f "$cfg" ]] || { error "Repository not found: $name"; return 1; }
+            _repo_revoke_trust "$name" || warn "Could not fully revoke trust for repository '$name'."
             rm -f -- "$cfg" "$key" || return 1
             rm -rf -- "$cache"
             sync_dir "$root" 2>/dev/null || true
@@ -466,7 +671,8 @@ cmd_repo() {
             (( failures == 0 )) || return 1
             ;;
         update|refresh)
-            local only="${1:-}" root f name url cache index_tmp sig_tmp
+            local only="${1:-}" adopt=0 root f name url cache index_tmp sig_tmp
+            [[ "${2:-}" == "--adopt-legacy-index" ]] && adopt=1
             root="$(_repo_root)"; mkdir -p -- "$root" "$(_repo_cache_root)"
             local -a configs=()
             if [[ -n "$only" ]]; then
@@ -485,9 +691,30 @@ cmd_repo() {
                 [[ "$(jq -r '.enabled // true' "$f" 2>/dev/null)" == true ]] || continue
                 url="$(jq -r '.url // empty' "$f" 2>/dev/null)"
                 cache="$(_repo_cache "$name")"
-                mkdir -p -- "$cache" || { failures=$((failures + 1)); continue; }
-                index_tmp="$(mktemp "$cache/.index.XXXXXX")" || { failures=$((failures + 1)); continue; }
-                sig_tmp="$(mktemp "$cache/.sig.XXXXXX")" || { rm -f -- "$index_tmp"; failures=$((failures + 1)); continue; }
+                local cache_parent
+                cache_parent="$(dirname -- "$cache")"
+                mkdir -p -- "$cache_parent" || { failures=$((failures + 1)); continue; }
+
+                # Recover an old generation left by a crash between directory swaps.
+                shopt -s nullglob
+                local -a old_gens=("$cache_parent/.${name}.old."*)
+                shopt -u nullglob
+                if [[ ! -e "$cache" ]] && (( ${#old_gens[@]} > 0 )); then
+                    mv -- "${old_gens[${#old_gens[@]}-1]}" "$cache" || { failures=$((failures + 1)); continue; }
+                    warn "Recovered the previous index generation for '$name' after an interrupted update."
+                fi
+                rm -rf -- "$cache_parent/.${name}.old."* "$cache_parent/.${name}.gen."* 2>/dev/null || true
+
+                if [[ "$url" == http://* && "$(jq -r '.allow_insecure_http // false' "$f" 2>/dev/null)" != true ]]; then
+                    error "Repository '$name' uses HTTP without explicit opt-in; run 'ulpm repo add ... --allow-http'."
+                    failures=$((failures + 1))
+                    continue
+                fi
+
+                local gen
+                gen="$(mktemp -d "$cache_parent/.${name}.gen.XXXXXX")" || { failures=$((failures + 1)); continue; }
+                index_tmp="$gen/index.json"
+                sig_tmp="$gen/index.json.sig"
                 local base
                 base="$(_repo_base_url "$url")"
                 local fetch_ok=1
@@ -504,26 +731,56 @@ cmd_repo() {
                     _repo_fetch "$base/index.json" "$index_tmp" || fetch_ok=0
                     _repo_fetch "$base/index.json.sig" "$sig_tmp" || fetch_ok=0
                 fi
-                if (( fetch_ok == 0 )) || ! _repo_verify_index "$name" "$index_tmp" "$sig_tmp" "$(_repo_key "$name")"; then
+                if (( fetch_ok == 0 )) || ! _repo_verify_index "$name" "$index_tmp" "$sig_tmp" "$(_repo_key "$name")" "$adopt"; then
                     error "Could not update repository '$name'; keeping previous cached index."
-                    rm -f -- "$index_tmp" "$sig_tmp"
+                    rm -rf -- "$gen"
                     failures=$((failures + 1))
                     continue
                 fi
-                sync_file "$index_tmp" 2>/dev/null || true
-                sync_file "$sig_tmp" 2>/dev/null || true
-                if ! mv -f -- "$index_tmp" "$cache/index.json" || ! mv -f -- "$sig_tmp" "$cache/index.json.sig"; then
-                    rm -f -- "$index_tmp" "$sig_tmp"
+
+                # Merge revocations before publishing the new generation. The
+                # store is monotone, so a failed swap cannot lose revocations.
+                if ! _ulpm_revocations_merge_index "$index_tmp"; then
+                    error "Could not persist revocations from repository '$name'; keeping previous index."
+                    rm -rf -- "$gen"
                     failures=$((failures + 1))
                     continue
                 fi
-                if declare -F durable_write >/dev/null 2>&1; then
-                    durable_write "$cache/base-url" "$base" 644
+
+                local old_gen="$cache_parent/.${name}.old.$$"
+                rm -rf -- "$old_gen"
+                if [[ -e "$cache" ]] && ! mv -- "$cache" "$old_gen"; then
+                    rm -rf -- "$gen"
+                    failures=$((failures + 1))
+                    continue
+                fi
+                if ! mv -- "$gen" "$cache"; then
+                    [[ -e "$old_gen" && ! -e "$cache" ]] && mv -- "$old_gen" "$cache"
+                    rm -rf -- "$gen"
+                    failures=$((failures + 1))
+                    continue
+                fi
+                rm -rf -- "$old_gen"
+                if ! sync_dir "$cache_parent"; then
+                    warn "Index generation for '$name' could not be made durable."
+                fi
+
+                local new_seq new_hash cfg_tmp
+                new_seq="$(jq -r '.sequence // 0' "$cache/index.json")"
+                new_hash="$(sha256sum "$cache/index.json" | awk '{print $1}')"
+                cfg_tmp="$(mktemp "$(_repo_root)/.${name}.XXXXXX")" || { failures=$((failures + 1)); continue; }
+                if jq --argjson seq "$new_seq" --arg hash "$new_hash" \
+                    '.last_sequence = $seq | .last_index_sha256 = $hash' "$f" > "$cfg_tmp" && \
+                    chmod 600 "$cfg_tmp" && sync_file "$cfg_tmp" && mv -f -- "$cfg_tmp" "$f"; then
+                    sync_dir "$(_repo_root)" 2>/dev/null || true
                 else
-                    printf '%s\n' "$base" > "$cache/base-url"
-                    chmod 644 "$cache/base-url"
+                    rm -f -- "$cfg_tmp"
+                    error "Could not record index sequence for repository '$name'."
+                    failures=$((failures + 1))
+                    continue
                 fi
-                info "Updated '$name': $(jq '.packages | length' "$cache/index.json") packages."
+
+                info "Updated '$name': $(jq '.packages | length' "$cache/index.json") packages (sequence $new_seq)."
                 updated=$((updated + 1))
             done
             if (( failures != 0 )); then

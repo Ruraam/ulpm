@@ -1061,6 +1061,20 @@ lpk_run_isolated() {
 
     local publisher_fp
     publisher_fp="$(package_publisher_fingerprint "$pkg_path" 2>/dev/null || true)"
+    local package_version
+    package_version="$(jq -r '.version // "1.0.0"' "$manifest_file" 2>/dev/null || printf '1.0.0')"
+    if _ulpm_key_is_revoked "$publisher_fp"; then
+        error "Refusing to run '$app_id': its publisher key is revoked (${publisher_fp:-unsigned})."
+        _cleanup_sandbox_instance
+        trap - EXIT
+        return 1
+    fi
+    if _ulpm_package_is_revoked "$app_id" "$package_version" "$package_arch"; then
+        error "Refusing to run '$app_id' $package_version ($package_arch): this version is revoked."
+        _cleanup_sandbox_instance
+        trap - EXIT
+        return 1
+    fi
 
     # An app_id belongs to the publisher that installed it. A different
     # signer is refused; a package whose app_id is not installed runs with

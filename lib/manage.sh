@@ -543,7 +543,7 @@ cmd_runtime() {
 # ==============================================================================
 
 cmd_install() {
-    local repo_filter="" reinstall=0 dry=0 accept_permissions=0
+    local repo_filter="" reinstall=0 dry=0 accept_permissions=0 allow_downgrade=0
     local -a passthrough_args=()
 
     while [[ $# -gt 0 ]]; do
@@ -564,6 +564,10 @@ cmd_install() {
                 accept_permissions=1
                 shift
                 ;;
+            --allow-downgrade)
+                allow_downgrade=1
+                shift
+                ;;
             *)
                 passthrough_args+=("$1")
                 shift
@@ -573,7 +577,7 @@ cmd_install() {
 
     local source="${passthrough_args[0]:-}"
     [[ -n "$source" ]] || {
-        error "Usage: ulpm install [--repo <name>] [--reinstall] [--dry-run] [--accept-permissions] <package.lpk|app_id|url>"
+        error "Usage: ulpm install [--repo <name>] [--reinstall] [--dry-run] [--accept-permissions] [--allow-downgrade] <package.lpk|app_id|url>"
         return 1
     }
 
@@ -633,6 +637,7 @@ cmd_install() {
                 local ret=0
                 local -a install_args=()
                 (( accept_permissions )) && install_args+=(--accept-permissions)
+                (( allow_downgrade )) && install_args+=(--allow-downgrade)
                 INSTALL_ORIGIN="repo:${r_repo}:${r_id}" cmd_install "${install_args[@]}" "$tmp_dl" || ret=$?
                 rm -f -- "$tmp_dl"
                 return "$ret"
@@ -748,6 +753,18 @@ cmd_install() {
     local db_file="${ULPM_DB:-${ULPM_DATA_HOME:-$HOME/.local/share/ulpm}/installed.db}"
     local old_publisher_fp="" new_publisher_fp=""
     new_publisher_fp="$(package_publisher_fingerprint "$tmp_lpk" 2>/dev/null || true)"
+    local app_arch
+    app_arch="$(jq -r '.arch // "all"' <<< "$manifest_raw" 2>/dev/null || printf 'all')"
+    if _ulpm_key_is_revoked "$new_publisher_fp"; then
+        _manage_cleanup_install "$tmp_lpk" ""
+        error "Refusing to install '$app_id': its publisher key is revoked (${new_publisher_fp:-unsigned})."
+        return 1
+    fi
+    if _ulpm_package_is_revoked "$app_id" "$app_version" "$app_arch"; then
+        _manage_cleanup_install "$tmp_lpk" ""
+        error "Refusing to install '$app_id' $app_version ($app_arch): this version is revoked."
+        return 1
+    fi
     if _db_app_id_exists "$db_file" "$app_id"; then
         old_publisher_fp="$(_db_get_publisher_by_id "$db_file" "$app_id" 2>/dev/null || true)"
         if [[ -z "$old_publisher_fp" ]]; then
@@ -846,6 +863,15 @@ cmd_install() {
         old_origin="$(awk -F'|' -v id="$app_id" '$1 == id { print $5; exit }' "$db_file")"
     fi
     old_version="$(printf '%s' "$old_version" | tr -cd 'A-Za-z0-9.+_-')"
+    if [[ -n "$old_version" && "$old_version" != "$app_version" ]]; then
+        local cmp_down=0
+        semver_compare "$old_version" "$app_version" || cmp_down=$?
+        if (( cmp_down == 1 )) && (( allow_downgrade == 0 )); then
+            _manage_cleanup_install "$tmp_lpk" ""
+            error "Refusing to downgrade '$app_name' from $old_version to $app_version without --allow-downgrade."
+            return 1
+        fi
+    fi
     [[ ! -L "$final_pkg" ]] || {
         _manage_cleanup_install "$tmp_lpk" ""
         error "Refusing symlinked installed package: $final_pkg"
