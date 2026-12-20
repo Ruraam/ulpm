@@ -168,7 +168,7 @@ Permissions are declarative requests. Local overrides are merged on top, then th
 
 A `permissions` object that omits a key denies it. Older manifests without a `permissions` object keep their explicit top-level `network` value; otherwise network defaults to `false`. Unknown modes or non-boolean values are rejected.
 
-Custom filesystem destinations must be absolute, must not be `/`, and cannot target `/proc`, `/sys`, `/dev` or `/run`. The resolved source is checked against a sensitive-path denylist (`~/.ssh`, `~/.gnupg`, ULPM keys/configuration, browser profiles), even through symlinks.
+Custom filesystem destinations must be absolute, must not be `/`, and cannot target system prefixes (`/proc`, `/sys`, `/dev`, `/run`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib*`, `/boot`, `/var`, `/root`, `/opt`). The resolved source is checked against a sensitive-path denylist (`~/.ssh`, `~/.gnupg`, keyrings, ULPM state, `~/.var/app`, browser profiles), including descendants and ancestors, even through symlinks; sources resolving under `/proc`, `/sys`, `/dev` or `/run` are refused.
 
 ## Signature trailer
 
