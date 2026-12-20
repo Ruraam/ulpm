@@ -296,7 +296,7 @@ ulrm publish
 | Command | Description |
 | :--- | :--- |
 | `init` | Create the repository and generate the release key if missing |
-| `add <files>` | Copy packages and sign unsigned ones with the release key |
+| `add <files>` | Copy packages and sign unsigned ones with the release key (uses the structured `ulpm verify` verdict) |
 | `rebuild`, `index` | Rebuild and sign `index.json`, refresh the public key |
 | `publish` | Publish using `PUBLISH_METHOD` |
 | `help` | Show usage |

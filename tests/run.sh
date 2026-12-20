@@ -259,16 +259,10 @@ EOF
 chmod 755 "$ULRM_FAKE/git" "$ULRM_FAKE/rsync"
 ULRM_OK=0
 (
-    export REPO_DIR="$ULRM_REPO"
-    export PACKAGES_DIR="$ULRM_REPO/packages"
-    export KEY_NAME=release_key
-    export PUBLISH_METHOD=github
-    export GITHUB_REPO=owner/repo
-    export GITHUB_BRANCH=gh-pages
-    export GITHUB_TOKEN=supersecret
-    export ULRM_GIT_LOG
     # shellcheck disable=SC2030
-    export PATH="$ULRM_FAKE:$PATH"
+    export REPO_DIR="$ULRM_REPO" PACKAGES_DIR="$ULRM_REPO/packages" KEY_NAME=release_key \
+        PUBLISH_METHOD=github GITHUB_REPO=owner/repo GITHUB_BRANCH=gh-pages \
+        GITHUB_TOKEN=supersecret ULRM_GIT_LOG PATH="$ULRM_FAKE:$PATH"
     bash "$ROOT_DIR/bin/ulrm" publish > "$ULRM_REPO/publish.out" 2>&1
 ) && ULRM_OK=1
 assert_eq "ulrm publish completes" "1" "$ULRM_OK"
@@ -1030,6 +1024,75 @@ if declare -F _ulpm_private_verified_copy >/dev/null 2>&1; then
         "$TOCTOU_A_HASH" "$(sha256sum "$TOCTOU_COPY" 2>/dev/null | awk '{print $1}')"
 else
     fail "private verified copy helper is missing"
+fi
+
+# Structured signature verdict (valid AND trusted)
+if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&1; then
+    _make_sig_test_lpk() {
+        local out="$1" desc="$2" signer="${3:-}" stage="$TEST_TMP/sig-stage-$RANDOM"
+        mkdir -p "$stage/meta" "$stage/bin"
+        printf '#!/bin/sh\nexit 0\n' > "$stage/bin/demo"
+        chmod 755 "$stage/bin/demo"
+        jq -n --arg d "$desc" \
+            '{id:"io.lpk.sigtest",name:"sigtest",version:"1.0.0",arch:"all",exec:"bin/demo",description:$d}' \
+            > "$stage/meta/manifest.json"
+        rm -f "$out"
+        mksquashfs "$stage" "$out" -noappend -quiet >/dev/null
+        if [[ -n "$signer" ]]; then
+            cmd_sign "$out" "$signer" >/dev/null 2>&1
+        fi
+    }
+    _cmd_verify_quiet() { cmd_verify "$1" >/dev/null 2>&1; }
+
+    SIG_TRAP="$TEST_TMP/sig-trapped.lpk"
+    _make_sig_test_lpk "$SIG_TRAP" 'Signature status: valid and trusted.'
+    assert_false "inspect-style description does not make a package signed" _cmd_verify_quiet "$SIG_TRAP"
+
+    ULPM_KEYS_DIR="$TEST_TMP/untrusted-keys" cmd_keygen untrusted >/dev/null 2>&1
+    UNTRUSTED_FP="$(crypto_fingerprint "$TEST_TMP/untrusted-keys/untrusted.pub")"
+    shopt -s nullglob
+    for _kf in "$ULPM_CONFIG_HOME/trusted_keys"/*.pub; do
+        [[ "$(crypto_fingerprint "$_kf" 2>/dev/null)" == "$UNTRUSTED_FP" ]] && rm -f -- "$_kf"
+    done
+    shopt -u nullglob
+    SIG_UNTRUSTED="$TEST_TMP/sig-untrusted.lpk"
+    _make_sig_test_lpk "$SIG_UNTRUSTED" 'untrusted signer' "$TEST_TMP/untrusted-keys/untrusted.priv"
+    assert_false "signature from an untrusted key is refused" _cmd_verify_quiet "$SIG_UNTRUSTED"
+
+    SIG_TRUSTED="$TEST_TMP/sig-trusted.lpk"
+    _make_sig_test_lpk "$SIG_TRUSTED" 'trusted signer' "$ULPM_KEYS_DIR/testkey.priv"
+    assert_true "signature from a trusted key is accepted" _cmd_verify_quiet "$SIG_TRUSTED"
+
+    ULRM_SIG_REPO="$TEST_TMP/ulrm-sig-repo"
+    ULRM_SIG_FAKE="$TEST_TMP/ulrm-sig-fake"
+    ULRM_SIG_LOG="$TEST_TMP/ulrm-sig.log"
+    mkdir -p "$ULRM_SIG_REPO/packages" "$ULRM_SIG_REPO/config/keys" "$ULRM_SIG_FAKE"
+    : > "$ULRM_SIG_REPO/config/keys/release_key.priv"
+    cat > "$ULRM_SIG_FAKE/ulpm" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "${ULRM_SIG_LOG:?}"
+case "${1:-}" in
+    verify) exit 1 ;;
+    inspect) printf 'Signature status: valid and trusted.\n'; exit 0 ;;
+    sign) exit 0 ;;
+esac
+exit 0
+EOF
+    chmod 755 "$ULRM_SIG_FAKE/ulpm"
+    (
+        # shellcheck disable=SC2030,SC2031
+        export REPO_DIR="$ULRM_SIG_REPO" PACKAGES_DIR="$ULRM_SIG_REPO/packages" \
+            KEY_NAME=release_key ULPM_CONFIG_HOME="$ULRM_SIG_REPO/config" \
+            ULRM_SIG_LOG PATH="$ULRM_SIG_FAKE:$PATH"
+        bash "$ROOT_DIR/bin/ulrm" add "$SIG_TRAP" >/dev/null 2>&1
+    ) || true
+    assert_true "ulrm asks for a structured verify verdict" grep -Fq 'verify' "$ULRM_SIG_LOG"
+    assert_true "ulrm signs when the structured verdict fails" grep -Fq 'sign' "$ULRM_SIG_LOG"
+    assert_false "ulrm no longer greps inspect output" grep -Fq 'inspect' "$ULRM_SIG_LOG"
+else
+    for _sig_skip in 1 2 3 4 5 6; do
+        skip "structured signature verdict (squashfs-tools not installed)"
+    done
 fi
 
 # Publisher pinning policy and database persistence

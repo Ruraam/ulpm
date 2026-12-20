@@ -1547,6 +1547,22 @@ cmd_info() {
     printf 'Size: %s bytes\n' "$(stat -c '%s' "$lpk_file" 2>/dev/null || stat -f '%z' "$lpk_file" 2>/dev/null || echo '-')"
 }
 
+cmd_verify() {
+    local package="${1:-}" rc=0
+    [[ -n "$package" ]] || { error 'Usage: ulpm verify <package.lpk>'; return 2; }
+    [[ -f "$package" && -r "$package" && ! -L "$package" ]] || {
+        error "Package not found or unreadable: $package"
+        return 1
+    }
+    verify_package "$package" || rc=$?
+    case "$rc" in
+        0) info 'Signature status: valid and trusted.'; return 0 ;;
+        2) error 'Signature status: unsigned package.'; return 1 ;;
+        3) error 'Signature status: signature valid, publisher key not trusted.'; return 1 ;;
+        *) error 'Signature status: invalid or unreadable signature.'; return 1 ;;
+    esac
+}
+
 cmd_inspect() {
     local package="${1:-}" manifest="" rc=0
     [[ -n "$package" ]] || { error 'Usage: ulpm inspect <package.lpk>'; return 2; }
