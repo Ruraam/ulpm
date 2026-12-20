@@ -435,7 +435,7 @@ version_matches_constraint() {
 manifest_resolve_effective() {
     local manifest_file="$1"
     local app_id="$2"
-    local override_file="${ULPM_OVERRIDES_DIR:-${ULPM_CONFIG_HOME:-$HOME/.config}/ulpm/overrides}/${app_id}.json"
+    local override_file="${ULPM_OVERRIDES_DIR:-${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}/overrides}/${app_id}.json"
 
     if [[ ! -f "$manifest_file" ]]; then
         printf '{}\n'
@@ -462,7 +462,7 @@ manifest_get() {
 
 manifest_set_override() {
     local app_id="$1" jq_path="$2" val="$3"
-    local overrides_dir="${ULPM_OVERRIDES_DIR:-${ULPM_CONFIG_HOME:-$HOME/.config}/ulpm/overrides}"
+    local overrides_dir="${ULPM_OVERRIDES_DIR:-${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}/overrides}"
     mkdir -p "$overrides_dir" || return 1
     local override_file="$overrides_dir/${app_id}.json"
     local current="{}"
@@ -495,7 +495,7 @@ manifest_set_override() {
 
 manifest_reset_overrides() {
     local app_id="$1"
-    local override_file="${ULPM_OVERRIDES_DIR:-${ULPM_CONFIG_HOME:-$HOME/.config}/ulpm/overrides}/${app_id}.json"
+    local override_file="${ULPM_OVERRIDES_DIR:-${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}/overrides}/${app_id}.json"
     if [[ -f "$override_file" ]]; then
         rm -f "$override_file"
         info "Overrides successfully reset for [$app_id]"
@@ -888,8 +888,8 @@ cmd_doctor() {
     fi
 
     # 7. Keys & Keychain
-    local keys_dir="${ULPM_KEYS_DIR:-${ULPM_CONFIG_HOME:-$HOME/.config}/ulpm}/keys"
-    local trusted_dir="${ULPM_CONFIG_HOME:-$HOME/.config}/ulpm/trusted_keys"
+    local keys_dir="${ULPM_KEYS_DIR:-${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}}/keys"
+    local trusted_dir="${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}/trusted_keys"
     local default_priv="$keys_dir/default.priv"
     if [[ -f "$default_priv" ]]; then
         printf '%-34s : %b (Default private key present)\n' 'Cryptographic Keypair' "$ok"

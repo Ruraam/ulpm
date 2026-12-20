@@ -1685,7 +1685,7 @@ EOF
     done
 
     # Hardened Seccomp BPF injection
-    local seccomp_bpf="${ULPM_SECCOMP_FILTER:-${ULPM_CONFIG_HOME:-$HOME/.config}/ulpm/seccomp/default.bpf}"
+    local seccomp_bpf="${ULPM_SECCOMP_FILTER:-${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}/seccomp/default.bpf}"
     local seccomp_fd_arg=()
     if [[ "$cli_profile" == "strict" ]] && [[ -f "$seccomp_bpf" && -r "$seccomp_bpf" ]]; then
         exec 9<"$seccomp_bpf"
