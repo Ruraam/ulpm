@@ -40,7 +40,7 @@ usr/
 bin/
 ```
 
-A rootfs is detected when:
+A rootfs is detected on the extracted payload when:
 
 - the top-level `type` or `kind` field is `rootfs`, `distro` or `os`, or
 - the archive contains `root/etc` + `root/usr` with `root/bin`, or

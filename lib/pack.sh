@@ -22,75 +22,93 @@ validate_manifest() {
     manifest_validate_file "$manifest" >/dev/null
 }
 
+_elf_needed_sonames() {
+    local file="$1"
+    if command -v readelf >/dev/null 2>&1; then
+        readelf -d "$file" 2>/dev/null | awk '
+            /\(NEEDED\)/ {
+                for (i = 1; i <= NF; i++) {
+                    if ($i ~ /^\[.*\]$/) { gsub(/[\[\]]/, "", $i); print $i; break }
+                }
+            }
+        '
+    elif command -v objdump >/dev/null 2>&1; then
+        objdump -p "$file" 2>/dev/null | awk '$1 == "NEEDED" { print $2 }'
+    else
+        return 1
+    fi | sort -u
+}
+
+_elf_find_library() {
+    local soname="$1" root="$2" origin="$3" d p
+    for d in "$origin" "$root/lib" "$root/usr/lib" "$root/lib64" "$root/usr/lib64"; do
+        [[ -n "$d" && -f "$d/$soname" ]] && { printf '%s\n' "$d/$soname"; return 0; }
+    done
+    if command -v ldconfig >/dev/null 2>&1; then
+        p="$(ldconfig -p 2>/dev/null | awk -v n="$soname" '$1 == n { print $NF; exit }')"
+        [[ -n "$p" && -f "$p" ]] && { printf '%s\n' "$p"; return 0; }
+    fi
+    local -a dirs=(/lib /usr/lib /lib64 /usr/lib64 /usr/local/lib)
+    shopt -s nullglob
+    dirs+=(/lib/*-linux-gnu /usr/lib/*-linux-gnu)
+    shopt -u nullglob
+    for d in "${dirs[@]}"; do
+        [[ -f "$d/$soname" ]] && { printf '%s\n' "$d/$soname"; return 0; }
+    done
+    return 1
+}
+
 bundle_elf_libraries() {
     local root_dir="${1:-}"
     # shellcheck disable=SC2034
     local bin_rel="${2:-}"
-    local lib_dest loader
-
-    if [[ -z "$root_dir" || ! -d "$root_dir" ]]; then
-        warn "Invalid payload directory; skipping ELF dependency bundling."
-        return 0
-    fi
-    lib_dest="$root_dir/lib"
-    mkdir -p -- "$lib_dest" || {
-        warn "Cannot create library destination: $lib_dest"
-        return 0
+    local lib_dest
+    [[ -n "$root_dir" && -d "$root_dir" ]] || {
+        error "Invalid payload directory for ELF bundling: ${root_dir:-<empty>}"
+        return 1
     }
+    lib_dest="$root_dir/lib"
+    mkdir -p -- "$lib_dest" || return 1
 
-    if ! loader="$(find_host_loader 2>/dev/null)" || [[ -z "$loader" || ! -x "$loader" ]]; then
-        warn "Dynamic host linker not detected; skipping DT_NEEDED bundling."
-        return 0
-    fi
+    local -a queue=()
+    local -A queued=() seen=()
+    local f soname path bname idx=0 needed
+    while IFS= read -r -d '' f; do
+        queue+=("$f")
+        queued["$f"]=1
+    done < <(find "$root_dir" -xdev -type f \( -perm -0100 -o -name '*.so' -o -name '*.so.*' \) -print0 2>/dev/null)
 
-    log "Bundling dependencies via host linker ($loader)..."
-    local added=1 iterations=0 max_iterations=10
-    local bin lib_path bname
-    local -A seen_libs=()
-
-    while (( added > 0 && iterations < max_iterations )); do
-        added=0
-        iterations=$((iterations + 1))
-
-        while IFS= read -r -d '' bin; do
-            [[ -f "$bin" ]] || continue
-
-            while IFS= read -r lib_path; do
-                [[ "$lib_path" == /* && -f "$lib_path" ]] || continue
-                bname="$(basename -- "$lib_path")"
-
-                if [[ "$bname" =~ ^(ld-linux|ld-musl|libc\.so|libm\.so|libpthread\.so|libdl\.so|librt\.so|libresolv\.so|libutil\.so|libnss_|libGL|libEGL|libGLX|libGLdispatch|libdrm|libvulkan|libX11|libxcb|libXau|libasound|libpulse|libpipewire|libwayland) ]]; then
-                    continue
-                fi
-
-                if [[ -z "${seen_libs["$bname"]:-}" ]]; then
-                    seen_libs["$bname"]=1
-                    if [[ ! -e "$lib_dest/$bname" ]]; then
-                        if cp -L -- "$lib_path" "$lib_dest/$bname" 2>/dev/null; then
-                            added=$((added + 1))
-                        fi
-                    fi
-                fi
-            done < <(
-                "$loader" --list "$bin" 2>/dev/null |
-                awk '
-                {
-                    for (i = 1; i <= NF; i++) {
-                        token = $i
-                        if (token ~ /^\//) {
-                            sub(/[),;]+$/, "", token)
-                            print token
-                        }
-                    }
+    while (( idx < ${#queue[@]} )); do
+        f="${queue[$idx]}"
+        idx=$((idx + 1))
+        needed="$(_elf_needed_sonames "$f")" || {
+            error "Cannot read ELF dependencies of '$f' (readelf or objdump required)."
+            return 1
+        }
+        while IFS= read -r soname; do
+            [[ -n "$soname" ]] || continue
+            if [[ "$soname" =~ ^(ld-linux|ld-musl|libc\.so|libm\.so|libpthread\.so|libdl\.so|librt\.so|libresolv\.so|libutil\.so|libnss_|libGL|libEGL|libGLX|libGLdispatch|libdrm|libvulkan|libX11|libxcb|libXau|libasound|libpulse|libpipewire|libwayland) ]]; then
+                continue
+            fi
+            [[ -n "${seen[$soname]:-}" ]] && continue
+            seen[$soname]=1
+            path="$(_elf_find_library "$soname" "$root_dir" "$(dirname -- "$f")")" || {
+                error "Could not resolve ELF dependency '$soname' needed by '$f'."
+                return 1
+            }
+            bname="$(basename -- "$path")"
+            if [[ "$path" != "$lib_dest/$bname" && ! -e "$lib_dest/$bname" ]]; then
+                cp -L -- "$path" "$lib_dest/$bname" || {
+                    error "Could not bundle library '$path' needed by '$f'."
+                    return 1
                 }
-                ' | sort -u
-            )
-        done < <(find "$root_dir" -xdev -type f \( -perm -0100 -o -name '*.so' -o -name '*.so.*' \) -print0 2>/dev/null)
+            fi
+            if [[ -z "${queued["$lib_dest/$bname"]:-}" ]]; then
+                queue+=("$lib_dest/$bname")
+                queued["$lib_dest/$bname"]=1
+            fi
+        done <<< "$needed"
     done
-
-    if (( iterations >= max_iterations && added > 0 )); then
-        warn "ELF dependency bundling reached its iteration limit ($max_iterations)."
-    fi
     return 0
 }
 
@@ -675,16 +693,16 @@ cmd_pack() {
 
     mkdir -p -- "$build_stage/meta" "$build_stage/root" || { _cleanup_pack_stage; return 1; }
 
-    # [ULPM v6.1] Rootfs detection: changes entrypoint mode and skips bundler
+    log "Extracting assets from $src..."
+    extract_any_payload "$src" "$build_stage/root" || { _cleanup_pack_stage; return 1; }
+
+    # Rootfs detection must run on the extracted tree, never on an empty stage.
     local is_rootfs_payload=false
     if [[ -d "$build_stage/root/etc" && -d "$build_stage/root/usr" ]] || \
        [[ -d "$build_stage/root/root/etc" && -d "$build_stage/root/root/usr" ]]; then
         is_rootfs_payload=true
         info "RootFS payload detected (etc/ + usr/)."
     fi
-
-    log "Extracting assets from $src..."
-    extract_any_payload "$src" "$build_stage/root" || { _cleanup_pack_stage; return 1; }
 
     local detected_exec="" f
     # [ULPM v6.1] Absolute priority: launch.sh inside a rootfs
@@ -732,7 +750,10 @@ cmd_pack() {
     if [[ "$is_rootfs_payload" == "true" ]]; then
         info "RootFS payload: skipping dynamic library bundling."
     elif [[ "$no_scan" != "true" && "${ULPM_NO_SCAN:-0}" != "1" ]]; then
-        bundle_elf_libraries "$build_stage/root" "$detected_exec"
+        bundle_elf_libraries "$build_stage/root" "$detected_exec" || {
+            _cleanup_pack_stage
+            return 1
+        }
     else
         info "Skipping dynamic library scan."
     fi
