@@ -164,6 +164,41 @@ case "${STRICT_BW2[*]}" in
     *ULPM_HOST_DISPLAY*) pass "non-strict still forwards X11 display" ;;
     *) fail "non-strict still forwards X11 display" ;;
 esac
+
+CONSENT_MIN="$(_ulpm_permissions_minimal)"
+CONSENT_SHOW="$(jq -c '.dbus.session.talk=["org.example.Talk"] | .dbus.session.own=["org.freedesktop.secrets.*"] | .gui=true' <<< "$MAX_PERMS")"
+CONSENT_TEXT="$(_ulpm_consent_text io.lpk.demo "$CONSENT_SHOW" "" 'abcdef0123456789' app 2>/dev/null || true)"
+case "$CONSENT_TEXT" in
+    *"dbus own"*) pass "consent shows own D-Bus rules" ;;
+    *) fail "consent shows own D-Bus rules" ;;
+esac
+case "$CONSENT_TEXT" in
+    *"dbus defaults"*) pass "consent shows default D-Bus grants" ;;
+    *) fail "consent shows default D-Bus grants" ;;
+esac
+case "$CONSENT_TEXT" in
+    *"publisher fingerprint"*) pass "consent shows the publisher fingerprint" ;;
+    *) fail "consent shows the publisher fingerprint" ;;
+esac
+ROOTFS_CONSENT_TEXT="$(_ulpm_consent_text io.lpk.demo "$CONSENT_MIN" "" 'abcdef' rootfs 2>/dev/null || true)"
+case "$ROOTFS_CONSENT_TEXT" in
+    *"execution mode: rootfs"*) pass "consent announces rootfs execution" ;;
+    *) fail "consent announces rootfs execution" ;;
+esac
+ESC_RULE=$'org.example.\033[31m'
+ESC_PERMS="$(jq -c --arg rule "$ESC_RULE" '.dbus.session.talk=[$rule]' <<< "$CONSENT_MIN")"
+ESC_TEXT="$(_ulpm_permissions_describe "$ESC_PERMS" 2>/dev/null || true)"
+case "$ESC_TEXT" in
+    *$'\033'*) fail "consent renders ESC inert" ;;
+    *) pass "consent renders ESC inert" ;;
+esac
+case "$ESC_TEXT" in
+    *'^['*) pass "consent displays the escaped control sequence" ;;
+    *) fail "consent displays the escaped control sequence" ;;
+esac
+assert_false "no unconditional Recalbox share bind" \
+    grep -q '/recalbox/share' "$ULPM_LIB_DIR/sandbox.sh"
+
 # GitHub token boundary
 assert_true "allow token for HTTPS github.com" _stream_github_auth_allowed 'https://github.com/o/r/releases/download/x.lpk'
 assert_true "allow token for HTTPS githubusercontent" _stream_github_auth_allowed 'https://objects.githubusercontent.com/blob'
@@ -370,6 +405,26 @@ case "$_plan_out" in
     *alpha*) pass "--repo failure names the constrained repository" ;;
     *) fail "--repo failure names the constrained repository (got: $_plan_out)" ;;
 esac
+
+write_test_repo t-multi-a '[
+ {"id":"app-multi-a","name":"app-multi-a","version":"1.0.0","arch":"all","file":"app-multi-a.lpk","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+ {"id":"dep-multi-a","name":"dep-multi-a","version":"1.0.0","arch":"all","file":"dep-multi-a.lpk","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+]'
+write_test_repo t-multi-b '[
+ {"id":"app-multi-b","name":"app-multi-b","version":"1.0.0","arch":"all","file":"app-multi-b.lpk","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+]'
+_plan_rc=0
+_deps_resolve_plan --repo t-multi-a app-multi-a app-multi-b >/dev/null 2>&1 || _plan_rc=$?
+assert_eq "--repo applies to every root, not only the first" "1" "$_plan_rc"
+
+write_test_repo t-aff-a '[
+ {"id":"app-affinity","name":"app-affinity","version":"1.0.0","arch":"all","file":"app-affinity.lpk","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dependencies":["dep-affinity"]}
+]'
+write_test_repo t-aff-b '[
+ {"id":"dep-affinity","name":"dep-affinity","version":"1.0.0","arch":"all","file":"dep-affinity.lpk","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+]'
+assert_false "a repository added for an app does not silently supply its dependencies" \
+    _deps_resolve_plan app-affinity >/dev/null 2>&1
 # Permissions: least-privilege defaults and consent
 MIN_PERMS="$(_ulpm_permissions_minimal)"
 for key in network gpu audio gui; do
@@ -569,6 +624,52 @@ assert_eq "initial sequence is recorded" "1" \
 
 printf 'https://evil.example/\n' > "$(_repo_cache testrepo)/base-url"
 assert_eq "unsigned cache base-url is ignored" "$REPO12_REMOTE" "$(_repo_base_url_for testrepo)"
+
+_repo12_tamper_sign() {
+    local filter="$1" saved="$TEST_TMP/repo12-tampered-$RANDOM" seq
+    mkdir -p "$saved"
+    cp -- "$REPO12_REMOTE/index.json" "$REPO12_REMOTE/index.json.sig" "$saved/"
+    seq=$(( $(jq -r '.last_sequence // 0' "$ULPM_CONFIG_HOME/repos/testrepo.json") + 1 ))
+    jq --argjson seq "$seq" "$filter | .sequence = \$seq" "$REPO12_REMOTE/index.json" > "$REPO12_REMOTE/index.json.tmp" \
+        && mv -f -- "$REPO12_REMOTE/index.json.tmp" "$REPO12_REMOTE/index.json"
+    openssl pkeyutl -sign -rawin -inkey "$REPO12_PRIV" -in "$REPO12_REMOTE/index.json" \
+        -out "$REPO12_REMOTE/index.json.sig" 2>/dev/null
+    printf '%s\n' "$saved"
+}
+_repo12_restore_index() {
+    local saved="$1"
+    cp -- "$saved/index.json" "$saved/index.json.sig" "$REPO12_REMOTE/"
+    rm -rf -- "$saved"
+}
+
+SAVED_INDEX="$(_repo12_tamper_sign '.generated = "now"')"
+TXN12_RC=0; cmd_repo update testrepo >/dev/null 2>&1 || TXN12_RC=$?
+assert_eq "relative generated timestamp is refused" "1" "$TXN12_RC"
+_repo12_restore_index "$SAVED_INDEX"
+
+SAVED_INDEX="$(_repo12_tamper_sign '.expires = "+100 years"')"
+TXN12_RC=0; cmd_repo update testrepo >/dev/null 2>&1 || TXN12_RC=$?
+assert_eq "relative expiry timestamp is refused" "1" "$TXN12_RC"
+_repo12_restore_index "$SAVED_INDEX"
+
+cp -- "$ULPM_CONFIG_HOME/repos/testrepo.json" "$TEST_TMP/repo12-cfg-backup"
+jq '.url = "https://repo.example.com/ulpm" | .allow_insecure_http = false' \
+    "$TEST_TMP/repo12-cfg-backup" > "$ULPM_CONFIG_HOME/repos/testrepo.json"
+assert_false "HTTP base_url is refused without per-repository opt-in" \
+    _repo_validate_base_url testrepo 'http://repo.example.com/ulpm'
+assert_true "HTTPS base_url on the repository host is accepted" \
+    _repo_validate_base_url testrepo 'https://repo.example.com/ulpm'
+assert_false "file base_url is refused for a remote repository" \
+    _repo_validate_base_url testrepo 'file:///tmp/evil'
+assert_false "base_url host must match the repository host" \
+    _repo_validate_base_url testrepo 'https://evil.example/'
+cp -- "$TEST_TMP/repo12-cfg-backup" "$ULPM_CONFIG_HOME/repos/testrepo.json"
+
+cp -- "$(_repo_cache testrepo)/index.json" "$TEST_TMP/repo12-cached-index"
+jq '.base_url = "file:///tmp/evil"' "$TEST_TMP/repo12-cached-index" > "$(_repo_cache testrepo)/index.json"
+assert_false "cached base_url is re-verified before use" _repo_base_url_for testrepo
+cp -- "$TEST_TMP/repo12-cached-index" "$(_repo_cache testrepo)/index.json"
+
 
 ULPM_REPO_INDEX_EXPIRES='2000-01-01T00:00:00Z' _repo12_publish "$REPO12_REMOTE"
 TXN12_RC=0; cmd_repo update testrepo >/dev/null 2>&1 || TXN12_RC=$?
@@ -1105,6 +1206,97 @@ else
     skip "converted package provenance in inspect (squashfs-tools not installed)"
 fi
 
+# WAL durability and pending-recovery guards (#39)
+TXN39_WAL_DIR="$ULPM_STATE_HOME/wal"
+mkdir -p "$TXN39_WAL_DIR"
+TXN39_SNAP="$TEST_TMP/txn39-snap"
+mkdir -p "$TXN39_SNAP"
+printf 'data\n' > "$TXN39_SNAP/file"
+assert_true "snapshot sync succeeds normally" _txn_sync_snapshot "$TXN39_SNAP"
+TXN39_RC=0
+( sync_file() { return 1; }; _txn_sync_snapshot "$TXN39_SNAP" ) || TXN39_RC=$?
+assert_eq "snapshot sync failure is reported" "1" "$TXN39_RC"
+
+printf '/nonexistent\n' > "$TXN39_WAL_DIR/pending.wal"
+assert_true "pending transaction journal is detected" _txn_pending_recovery
+PENDING_OUT=""; PENDING_RC=0
+PENDING_OUT="$(cmd_install /does/not/exist 2>&1)" || PENDING_RC=$?
+assert_eq "direct install is refused during pending recovery" "1" "$PENDING_RC"
+case "$PENDING_OUT" in
+    *"recovery is pending"*) pass "direct install explains the pending recovery" ;;
+    *) fail "direct install explains the pending recovery (got: ${PENDING_OUT//$'\n'/ })" ;;
+esac
+PENDING_OUT=""; PENDING_RC=0
+PENDING_OUT="$(cmd_remove no-such-app 2>&1)" || PENDING_RC=$?
+assert_eq "direct remove is refused during pending recovery" "1" "$PENDING_RC"
+case "$PENDING_OUT" in
+    *"recovery is pending"*) pass "direct remove explains the pending recovery" ;;
+    *) fail "direct remove explains the pending recovery (got: ${PENDING_OUT//$'\n'/ })" ;;
+esac
+rm -f -- "$TXN39_WAL_DIR/pending.wal"
+assert_false "pending journal cleared after cleanup" _txn_pending_recovery
+
+ABANDON_LOCK_LOG="$TEST_TMP/abandon-lock.log"
+: > "$ABANDON_LOCK_LOG"
+: > "$TXN39_WAL_DIR/abandon.wal"
+(
+    acquire_lock() { printf 'acquire\n' >> "$ABANDON_LOCK_LOG"; ULPM_LOCK_HELD=1; return 0; }
+    release_lock() { printf 'release\n' >> "$ABANDON_LOCK_LOG"; ULPM_LOCK_HELD=0; }
+    cmd_transaction_abandon abandon >/dev/null 2>&1
+) || true
+assert_eq "abandon acquires the transaction lock" "acquire" "$(head -n 1 "$ABANDON_LOCK_LOG" 2>/dev/null || true)"
+assert_eq "abandon releases the transaction lock" "release" "$(tail -n 1 "$ABANDON_LOCK_LOG" 2>/dev/null || true)"
+# Bounded extraction policy
+if command -v tar >/dev/null 2>&1; then
+    EXTRACT_STAGE="$TEST_TMP/extract-stage"
+    mkdir -p "$EXTRACT_STAGE"
+    printf 'payload\n' > "$EXTRACT_STAGE/file"
+    ln -s file "$EXTRACT_STAGE/link"
+    tar -czf "$TEST_TMP/extract-symlink.tar.gz" -C "$EXTRACT_STAGE" .
+    rm -f "$EXTRACT_STAGE/link"
+    ln "$EXTRACT_STAGE/file" "$EXTRACT_STAGE/hard"
+    tar -czf "$TEST_TMP/extract-hardlink.tar.gz" -C "$EXTRACT_STAGE" .
+    rm -f "$EXTRACT_STAGE/hard"
+    printf 'two\n' > "$EXTRACT_STAGE/two"
+    printf 'three\n' > "$EXTRACT_STAGE/three"
+    tar -czf "$TEST_TMP/extract-many.tar.gz" -C "$EXTRACT_STAGE" .
+
+    assert_false "TAR symlink entry is refused" \
+        extract_any_payload "$TEST_TMP/extract-symlink.tar.gz" "$TEST_TMP/extract-out-symlink"
+    assert_false "TAR hardlink entry is refused" \
+        extract_any_payload "$TEST_TMP/extract-hardlink.tar.gz" "$TEST_TMP/extract-out-hardlink"
+    assert_false "TAR member count limit is enforced" \
+        env ULPM_ARCHIVE_MAX_FILES=2 extract_any_payload "$TEST_TMP/extract-many.tar.gz" "$TEST_TMP/extract-out-many"
+    assert_false "TAR byte limit is enforced" \
+        env ULPM_ARCHIVE_MAX_BYTES=5 extract_any_payload "$TEST_TMP/extract-many.tar.gz" "$TEST_TMP/extract-out-bytes"
+    # shellcheck disable=SC2031
+    assert_false "no unbounded tar fallback remains" grep -q 'tar -xf' "$ULPM_LIB_DIR/pack.sh"
+    # shellcheck disable=SC2031
+    assert_false "no unbounded unzip fallback remains" grep -q 'unzip -q -o' "$ULPM_LIB_DIR/pack.sh"
+else
+    for _extract_skip in 1 2 3 4 5 6; do
+        skip "bounded extraction (tar not installed)"
+    done
+fi
+
+if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&1; then
+    MANIFEST_CAP_STAGE="$TEST_TMP/manifest-cap-stage"
+    MANIFEST_CAP_PKG="$TEST_TMP/manifest-cap.lpk"
+    mkdir -p "$MANIFEST_CAP_STAGE/meta" "$MANIFEST_CAP_STAGE/bin"
+    printf '#!/bin/sh\nexit 0\n' > "$MANIFEST_CAP_STAGE/bin/demo"
+    chmod 755 "$MANIFEST_CAP_STAGE/bin/demo"
+    jq -n --arg pad "$(head -c 4096 /dev/zero | tr '\0' 'x')" \
+        '{id:"io.lpk.bigmanifest",name:"bigmanifest",version:"1.0.0",arch:"all",exec:"bin/demo",description:$pad}' \
+        > "$MANIFEST_CAP_STAGE/meta/manifest.json"
+    mksquashfs "$MANIFEST_CAP_STAGE" "$MANIFEST_CAP_PKG" -noappend -quiet >/dev/null 2>&1
+    assert_true "normal manifest fits the default cap" read_package_manifest "$MANIFEST_CAP_PKG"
+    # shellcheck disable=SC2031
+    assert_false "oversized manifest is refused" \
+        env ULPM_MANIFEST_MAX_BYTES=128 bash -c "source '$ULPM_LIB_DIR/utils.sh'; source '$ULPM_LIB_DIR/permissions.sh'; source '$ULPM_LIB_DIR/manifest.sh'; source '$ULPM_LIB_DIR/pack.sh'; read_package_manifest '$MANIFEST_CAP_PKG' >/dev/null"
+else
+    skip "manifest size cap (squashfs-tools not installed)"
+fi
+
 # Cryptography, trailer and publisher fingerprint
 if ! command -v openssl >/dev/null 2>&1; then
     fail "openssl is required for crypto tests"
@@ -1619,6 +1811,7 @@ EOF
         assert_false "e2e strict rootfs cuts custom binds" grep -Fq -- "$STRICT_CUSTOM" "$STRICT_LOG"
         assert_false "e2e strict rootfs cuts X11" grep -Fq -- 'ULPM_HOST_DISPLAY' "$STRICT_LOG"
         assert_true "e2e strict rootfs keeps Wayland" grep -Fq -- 'ULPM_HOST_WAYLAND_DISPLAY' "$STRICT_LOG"
+        assert_true "e2e strict rootfs unshares IPC" grep -Fxq -- '--unshare-ipc' "$STRICT_LOG"
 
         # D-Bus fail-closed: no proxy means no bus unless explicitly unfiltered.
         DBUS_STAGE="$E2E_DIR/stage-dbus"

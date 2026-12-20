@@ -43,8 +43,18 @@ _get_pkg_manifest() {
     if declare -F read_package_manifest >/dev/null 2>&1; then
         raw="$(read_package_manifest "$lpk_file")" || return 1
     else
-        raw="$(unsquashfs -cat "$lpk_file" meta/manifest.json 2>/dev/null || \
-               unsquashfs -cat "$lpk_file" lpk.json 2>/dev/null)" || return 1
+        local cap tmp
+        cap="$(_ulpm_manifest_cap)"
+        tmp="$(mktemp "${TMPDIR:-/tmp}/ulpm-manifest.XXXXXX")" || return 1
+        if ulpm_read_member_capped "$lpk_file" meta/manifest.json "$cap" "$tmp"; then
+            raw="$(cat -- "$tmp")"
+        elif ulpm_read_member_capped "$lpk_file" lpk.json "$cap" "$tmp"; then
+            raw="$(cat -- "$tmp")"
+        else
+            rm -f -- "$tmp"
+            return 1
+        fi
+        rm -f -- "$tmp"
     fi
     if declare -F manifest_validate_json >/dev/null 2>&1; then
         manifest_validate_json "$raw" >/dev/null || return 1
@@ -602,6 +612,11 @@ cmd_install() {
         error "Usage: ulpm install [--repo <name>] [--reinstall] [--dry-run] [--accept-permissions] [--allow-downgrade] <package.lpk|app_id|url>"
         return 1
     }
+    if [[ "${ULPM_TRANSACTION_ACTIVE:-0}" != 1 ]] && \
+       declare -F _txn_pending_recovery >/dev/null 2>&1 && _txn_pending_recovery; then
+        error "A transaction recovery is pending. Run 'ulpm transaction recover' or 'ulpm transaction abandon <journal>' before installing."
+        return 1
+    fi
 
     # 1. Signed repository resolution if not a URL and not a local file
     if [[ ! -f "$source" && ! "$source" =~ ^https?:// && "$source" != file://* ]]; then
@@ -841,7 +856,7 @@ cmd_install() {
     if (( accept_permissions )); then
         consent_ready=1
     elif [[ "${ULPM_TRANSACTION_ACTIVE:-0}" != 1 ]] && \
-         _ulpm_consent_ask "$app_id" "$requested_json" "$profile_name" "$provenance_note"; then
+         _ulpm_consent_ask "$app_id" "$requested_json" "$profile_name" "${new_publisher_fp:-unknown}" "app" "$provenance_note"; then
         consent_ready=1
     fi
 
@@ -853,16 +868,22 @@ cmd_install() {
 
     local tmp_icon="$icon_dir/$app_id.png"
     local tmp_icon_512="$icon_dir_512/$app_id.png"
-    if unsquashfs -cat "$tmp_lpk" meta/icon.png > "$tmp_icon" 2>/dev/null || \
-       unsquashfs -cat "$tmp_lpk" icon.png > "$tmp_icon" 2>/dev/null; then
+    local icon_cap
+    icon_cap="$(_ulpm_icon_cap)"
+    if ulpm_read_member_capped "$tmp_lpk" meta/icon.png "$icon_cap" "$tmp_icon"; then
+        :
+    elif ulpm_read_member_capped "$tmp_lpk" icon.png "$icon_cap" "$tmp_icon"; then
+        :
+    else
+        rm -f -- "$tmp_icon" "$tmp_icon_512"
+    fi
+    if [[ -f "$tmp_icon" ]]; then
         if [[ -s "$tmp_icon" ]] && [[ "$(head -c 8 -- "$tmp_icon" 2>/dev/null)" == $'\x89PNG\r\n\x1a\n' ]]; then
             chmod 644 "$tmp_icon" 2>/dev/null || true
             cp -f -- "$tmp_icon" "$tmp_icon_512" 2>/dev/null || true
         else
             rm -f -- "$tmp_icon" "$tmp_icon_512"
         fi
-    else
-        rm -f -- "$tmp_icon" "$tmp_icon_512"
     fi
 
     _safe_managed_dir "$apps_dir" || {
@@ -1210,6 +1231,10 @@ cmd_remove() {
     done
 
     [[ -n "$target" ]] || { error "Usage: ulpm remove [--purge] <app_name|app_id>"; return 1; }
+    if declare -F _txn_pending_recovery >/dev/null 2>&1 && _txn_pending_recovery; then
+        error "A transaction recovery is pending. Run 'ulpm transaction recover' or 'ulpm transaction abandon <journal>' before removing."
+        return 1
+    fi
     acquire_lock 10 || return 1
     trap 'release_lock >/dev/null 2>&1 || true' EXIT
 

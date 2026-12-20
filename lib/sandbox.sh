@@ -547,12 +547,13 @@ lpk_run_rootfs() {
         cbinds=("${_bind_source[@]}")
     fi
 
-    local g_gpu g_audio g_gui g_input
+    local g_gpu g_audio g_gui g_input g_dri
     g_gpu="$(jq -r '.gpu' <<< "$granted_json")"
     g_audio="$(jq -r '.audio' <<< "$granted_json")"
     g_gui="$(jq -r '.gui' <<< "$granted_json")"
     g_input="$(jq -r '.devices.input' <<< "$granted_json")"
-    [[ "$g_gpu" == "true" ]] || disable_gpu=true
+    g_dri="$(jq -r '.devices.dri' <<< "$granted_json")"
+    [[ "$g_gpu" == "true" && "$g_dri" == "true" ]] || disable_gpu=true
     [[ "$g_audio" == "true" ]] || disable_audio=true
     [[ "$g_gui" == "true" ]] || disable_gui=true
     [[ "$g_input" == "true" ]] || disable_input=true
@@ -668,7 +669,7 @@ lpk_run_rootfs() {
         esac
     fi
 
-    if [[ "$disable_gui" == "true" || -z "${DISPLAY:-}" ]]; then
+    if [[ "$strict_mode" == 1 || "$disable_gui" == "true" || -z "${DISPLAY:-}" ]]; then
         bwrap_args+=(--unshare-ipc)
     fi
 
@@ -734,16 +735,6 @@ lpk_run_rootfs() {
         bwrap_args+=(
             --bind-try "$pulse_sock" "$pulse_sock"
             --bind-try "$run_user_dir/pipewire-0" "$run_user_dir/pipewire-0"
-        )
-    fi
-
-    if [[ -d "/recalbox/share" ]]; then
-        bwrap_args+=(
-            --bind-try /recalbox/share /recalbox/share
-            --bind-try /recalbox/share/roms /recalbox/share/roms
-            --bind-try /recalbox/share/saves /recalbox/share/saves
-            --bind-try /recalbox/share/bios /recalbox/share/bios
-            --bind-try /recalbox/share/system /recalbox/share/system
         )
     fi
 
@@ -1118,7 +1109,10 @@ lpk_run_isolated() {
     if jq -e 'has("provenance")' <<< "$effective_json" >/dev/null 2>&1; then
         provenance_note="$(jq -r '"\(.converter) from \(.source) (upstream sha256 \(.upstream_sha256))"' <<< "$effective_json" 2>/dev/null || true)"
     fi
-    granted_json="$(_ulpm_consent_resolve "$app_id" "$requested_json" "${publisher_fp:-unknown}" "$profile_name" "$provenance_note")" || {
+    local rootfs_mode=0 consent_mode="app"
+    lpk_is_rootfs "$mnt_dir" "$manifest_raw" && rootfs_mode=1
+    (( rootfs_mode )) && consent_mode="rootfs"
+    granted_json="$(_ulpm_consent_resolve "$app_id" "$requested_json" "${publisher_fp:-unknown}" "$profile_name" "$consent_mode" "$provenance_note")" || {
         error "Could not resolve consented permissions for '$app_id'."
         _cleanup_sandbox_instance
         trap - EXIT
@@ -1181,7 +1175,7 @@ lpk_run_isolated() {
     }
     export ULPM_SANDBOX_APP_DATA_DIR="$app_data_dir"
 
-    if lpk_is_rootfs "$mnt_dir" "$manifest_raw"; then
+    if (( rootfs_mode )); then
         local rootfs_rc=0
         lpk_run_rootfs "$mnt_dir" "$app_id" "$exec_bin" "$cli_force_offline" "$(jq -r '.network' <<< "$granted_json")" \
             "$cli_no_gpu" "$cli_no_audio" "$cli_no_gui" "$cli_no_input" custom_binds "$granted_json" "$strict_flag" "$@" || rootfs_rc=$?
@@ -1463,7 +1457,7 @@ EOF
         done <<< "$custom_fs_entries"
     fi
 
-    if [[ "$allow_gui" != "true" || -z "${DISPLAY:-}" ]]; then
+    if (( strict_flag )) || [[ "$allow_gui" != "true" || -z "${DISPLAY:-}" ]]; then
         bwrap_args+=(--unshare-ipc)
     fi
 
@@ -1556,7 +1550,6 @@ EOF
     fi
 
     [[ -f "$HOME/.config/user-dirs.dirs" ]] && bwrap_args+=(--ro-bind-try "$HOME/.config/user-dirs.dirs" "$HOME/.config/user-dirs.dirs")
-    [[ -d "/recalbox/share" ]] && bwrap_args+=(--bind-try /recalbox/share /recalbox/share)
 
     # [ULPM v6.1] GUI: multiple X11 sockets, writable /tmp/.X11-unix, Wayland,
     # ULPM_HOST_* — factored into _ulpm_bind_gui_sockets.
