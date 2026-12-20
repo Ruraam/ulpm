@@ -270,7 +270,7 @@ _deps_select_candidate() {
         cfg="$config_root/repos/$repo.json"
         key="$config_root/repos/$repo.pub"
         [[ -f "$cfg" && -f "$key" ]] || continue
-        [[ "$(jq -r '.enabled // true' "$cfg" 2>/dev/null)" == true ]] || continue
+        [[ "$(jq -r 'if has("enabled") then .enabled else true end' "$cfg" 2>/dev/null)" == true ]] || continue
         if declare -F _repo_verify_index >/dev/null 2>&1; then
             _repo_verify_index "$repo" "$f" "$(dirname "$f")/index.json.sig" "$key" >/dev/null 2>&1 || continue
         fi
