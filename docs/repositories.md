@@ -170,7 +170,7 @@ ulpm repo install <app-id> [repository]
 
 - `update` fetches and verifies indexes for enabled repositories. A failed repository keeps its previous cached index. `--adopt-legacy-index` is the explicit one-time migration for indexes without a sequence.
 - `verify` re-checks cached indexes against pinned keys, freshness and sequence.
-- `enable`/`disable` toggle participation in updates, searches, installs and upgrades.
+- `enable`/`disable` toggle participation in updates, searches, installs and upgrades. A disabled repository is skipped entirely (its cached index is kept but not used).
 - `remove` deletes the configuration, pinned key and cached index, and revokes the trusted key copy it added (reporting anything that remains trusted).
 - `search` refreshes indexes and searches cached metadata.
 - `install` delegates to the transaction engine.

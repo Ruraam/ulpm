@@ -290,6 +290,21 @@ _plan_versions() {
     _deps_resolve_plan "$@" 2>/dev/null | jq -r '"\(.id)=\(.version)"' | sort | tr '\n' ' '
 }
 
+write_test_repo t-enabled '[
+ {"id":"app-disabled","name":"app-disabled","version":"1.0.0","arch":"all","file":"app-disabled.lpk","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dependencies":["lib-disabled"]},
+ {"id":"lib-disabled","name":"lib-disabled","version":"1.0.0","arch":"all","file":"lib-disabled-1.lpk","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+]'
+write_test_repo t-disabled '[
+ {"id":"lib-disabled","name":"lib-disabled","version":"9.0.0","arch":"all","file":"lib-disabled-9.lpk","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+]'
+jq '.enabled = false' "$ULPM_CONFIG_HOME/repos/t-disabled.json" > "$ULPM_CONFIG_HOME/repos/t-disabled.tmp" \
+    && mv -f -- "$ULPM_CONFIG_HOME/repos/t-disabled.tmp" "$ULPM_CONFIG_HOME/repos/t-disabled.json"
+assert_eq "disabled repository is not selected during resolution" \
+    "app-disabled=1.0.0 lib-disabled=1.0.0 " "$(_plan_versions app-disabled)"
+
+assert_false "the enabled fallback pattern is gone from lib/" \
+    grep -Rq -- '.enabled // true' "$ULPM_LIB_DIR"
+
 write_test_repo t1 '[
  {"id":"app1","name":"app1","version":"1.0.0","arch":"all","file":"app1.lpk","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dependencies":["lib1<=1.0.0"]},
  {"id":"lib1","name":"lib1","version":"1.0.0","arch":"all","file":"lib1-1.lpk","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
@@ -437,6 +452,36 @@ assert_eq "refuse sensitive bind through symlink" "2" "$_rc"
 assert_eq "allow ordinary bind source" "$TEST_TMP/ordinary-project" \
     "$(_ulpm_resolve_bind_source "$TEST_TMP/ordinary-project")"
 
+# Descendants, aliases and ULPM state must be refused too.
+mkdir -p "$HOME/.ssh/nested/deep" "$HOME/.var/app/io.lpk.denylist" \
+    "$HOME/.local/share/keyrings" "$ULPM_DATA_HOME/apps/denylist-app"
+printf 'key\n' > "$HOME/.ssh/id_ed25519"
+printf 'key\n' > "$HOME/.ssh/nested/deep/id_rsa"
+printf 'keyring\n' > "$HOME/.local/share/keyrings/login.keyring"
+ln -sfn "$HOME/.ssh/nested" "$TEST_TMP/ssh-descendant-alias"
+for _sensitive_case in \
+    "$HOME/.ssh/id_ed25519" \
+    "$HOME/.ssh/nested/deep/id_rsa" \
+    "$TEST_TMP/ssh-descendant-alias/deep/id_rsa" \
+    "$ULPM_DATA_HOME" \
+    "$ULPM_DATA_HOME/apps/denylist-app" \
+    "$HOME/.var/app/io.lpk.denylist" \
+    "$HOME/.local/share/keyrings/login.keyring"; do
+    _rc=0
+    _ulpm_resolve_bind_source "$_sensitive_case" >/dev/null 2>&1 || _rc=$?
+    assert_eq "refuse sensitive descendant: ${_sensitive_case#"$TEST_TMP"/}" "2" "$_rc"
+done
+if [[ -d /run/lock ]]; then
+    ln -sfn /var/run "$TEST_TMP/run-alias"
+    _rc=0
+    _ulpm_resolve_bind_source "$TEST_TMP/run-alias/lock" >/dev/null 2>&1 || _rc=$?
+    assert_eq "refuse /run through the /var/run alias" "2" "$_rc"
+fi
+assert_false "reject custom destination under /etc" _ulpm_valid_bind_dest /etc/passwd
+assert_false "reject custom destination under /usr" _ulpm_valid_bind_dest /usr/share/demo
+assert_false "reject custom destination under /var" _ulpm_valid_bind_dest /var/lib/demo
+assert_true "allow custom destination under home" _ulpm_valid_bind_dest "$HOME/Projects"
+
 DL_HOME="$TEST_TMP/downloads-home"
 mkdir -p "$DL_HOME/Downloads"
 assert_eq "accept a real Downloads directory" "$DL_HOME/Downloads" \
@@ -478,6 +523,10 @@ export ULPM_CONFIG_HOME="$TEST_TMP/repo12-config"
 export ULPM_CACHE_HOME="$TEST_TMP/repo12-cache"
 export ULPM_CONSENTS_DIR="$ULPM_CONFIG_HOME/consents"
 mkdir -p "$ULPM_CONFIG_HOME/repos" "$ULPM_CACHE_HOME/repos" "$ULPM_CONSENTS_DIR"
+: > "$ULPM_CONFIG_HOME/repos/disabled-only.pub"
+printf '{"enabled":false,"url":"%s"}\n' "$TEST_TMP/does-not-exist" \
+    > "$ULPM_CONFIG_HOME/repos/disabled-only.json"
+assert_true "disabled repository is not updated" cmd_repo update disabled-only
 REPO12_SRC="$TEST_TMP/repo12-src"
 REPO12_REMOTE="$TEST_TMP/repo12-remote"
 REPO12_REMOTE2="$TEST_TMP/repo12-remote2"
