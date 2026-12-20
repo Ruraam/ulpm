@@ -20,6 +20,7 @@ ULPM follows the XDG Base Directory specification and keeps all mutable state in
 | Secrets/config | `~/.config/ulpm/ulpm.conf` | `ULPM_CONFIG_FILE` |
 | Cache root | `~/.cache/ulpm` | `ULPM_CACHE_HOME` or `XDG_CACHE_HOME` |
 | WAL | `~/.local/state/ulpm/wal` | `ULPM_STATE_HOME` or `XDG_STATE_HOME` |
+| Transaction snapshots | `~/.local/state/ulpm/transactions` | derived from state root |
 | Per-app data | `~/.var/app/<app_id>` | — |
 | Desktop launchers | `~/.local/share/applications` | `XDG_DATA_HOME` |
 | Icons | `~/.local/share/icons/hicolor/{256x256,512x512}/apps` | `XDG_DATA_HOME` |
