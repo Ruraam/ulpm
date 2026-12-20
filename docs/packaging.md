@@ -89,14 +89,22 @@ A directory containing `meta/manifest.json` (or `manifest.json`) is packed as-is
 
 Pack flags can merge additional dependencies, runtime and `shared` into a pre-structured manifest.
 
+## Rootfs detection
+
+Rootfs detection runs **after** the payload has been extracted into the staging tree. A tree containing `etc/` + `usr/` (and a `bin/`) is packaged as `type: rootfs`, its entrypoint is recorded as an absolute path, and ELF bundling is skipped.
+
 ## Dynamic library bundling
 
 For application packages, `ulpm pack`:
 
-1. Finds the host dynamic loader.
-2. Resolves `DT_NEEDED` libraries with the loader.
+1. Reads `DT_NEEDED` entries statically with `readelf` (or `objdump`).
+2. Resolves each soname in the payload (`$ORIGIN`, `lib`, `usr/lib`, …), then the host `ldconfig` cache and standard library directories.
 3. Copies non-host-provided libraries into `root/lib`.
-4. Repeats up to 10 passes to capture transitive dependencies.
+4. Recursively scans the copied libraries for their own dependencies.
+
+Any failure to read the ELF dynamic section, resolve a dependency or copy one into the payload aborts packaging with the binary/library named. No partial LPK is left behind.
+
+The payload is never executed and the host loader is never invoked. A controlled regression test builds a binary with a constructor and an IFUNC resolver that write a marker file, links it to a test library, and packages the tree; no marker appears and a stub loader is never called. The exact bound is: `readelf`/`objdump` parse the payload headers and `ldconfig -p` reads the host cache; arbitrary ELF parser vulnerabilities or host-library code are outside that bound.
 
 The following are intentionally **not** bundled, because the host or runtime provides them:
 

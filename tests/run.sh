@@ -898,7 +898,7 @@ _commit_crash_test() (
 
     # shellcheck disable=SC2317,SC2329
     _repo_cache() { printf '%s/%s\n' "$root/cache/repos" "$1"; }
-    # shellcheck disable=SC2329
+    # shellcheck disable=SC2317,SC2329
     _repo_base_url_for() { printf 'file://%s\n' "$root/pkgs"; }
     _deps_resolve_plan() {
         printf '{"id":"one","name":"one","version":"1.0.0","arch":"all","repo":"r","file":"one.lpk","sha256":"%s","constraint":"*"}\n' "$h1"
@@ -1357,6 +1357,61 @@ else
     done
 fi
 
+# Packaging rootfs detection and ELF bundling bounds (#14)
+if command -v gcc >/dev/null 2>&1; then
+    C12_ROOT="$TEST_TMP/c12-root"
+    mkdir -p "$C12_ROOT/bin"
+    cat > "$TEST_TMP/c12-prog.c" <<'EOF'
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static void mark(void) {
+    const char *p = getenv("C12_MARKER");
+    if (!p) return;
+    int fd = open(p, O_CREAT | O_WRONLY, 0644);
+    if (fd >= 0) { (void)write(fd, "x", 1); close(fd); }
+}
+__attribute__((constructor)) static void ctor(void) { mark(); }
+static void *resolver(void) { mark(); return (void *)strlen; }
+char *foo(const char *) __attribute__((ifunc("resolver")));
+extern int demo(void);
+int main(void) { return demo() + (int)(long)foo("abc"); }
+EOF
+    cat > "$TEST_TMP/c12-lib.c" <<'EOF'
+int demo(void) { return 1; }
+EOF
+    gcc -shared -fPIC -o "$C12_ROOT/bin/libdemo.so" "$TEST_TMP/c12-lib.c"
+    gcc -O0 -Wl,-z,now -L"$C12_ROOT/bin" "-Wl,-rpath,\$ORIGIN" \
+        -o "$C12_ROOT/bin/prog" "$TEST_TMP/c12-prog.c" -ldemo
+    C12_MARKER="$TEST_TMP/c12-marker" bundle_elf_libraries "$C12_ROOT" "" >/dev/null 2>&1 || true
+    assert_false "host loader does not execute payload constructors or IFUNC resolvers" \
+        test -e "$TEST_TMP/c12-marker"
+
+    C12_LOADER_MARKER="$TEST_TMP/c12-loader-marker"
+    C12_RC=0
+    # shellcheck disable=SC2317,SC2329
+    ( find_host_loader() { : > "$C12_LOADER_MARKER"; return 0; }; bundle_elf_libraries "$C12_ROOT" "" ) >/dev/null 2>&1 || C12_RC=$?
+    assert_eq "bundling succeeds without consulting the host loader" "0" "$C12_RC"
+    assert_false "bundling never invokes the host loader" test -e "$C12_LOADER_MARKER"
+    C12_RC=0
+    ( rm -rf -- "${C12_ROOT:?}/lib"; cp() { return 1; }; bundle_elf_libraries "$C12_ROOT" "" ) >/dev/null 2>&1 || C12_RC=$?
+    assert_eq "library copy failure fails packaging" "1" "$C12_RC"
+else
+    for _c12_skip in 1 2 3; do
+        skip "ELF bundling execution bound (gcc not installed)"
+    done
+fi
+
+PACK_FAIL_OUT="$TEST_TMP/pack-fail.lpk"
+PACK_FAIL_STAGE="$TEST_TMP/pack-fail-stage"
+mkdir -p "$PACK_FAIL_STAGE"
+printf 'old artifact\n' > "$PACK_FAIL_OUT"
+PACK_FAIL_RC=0
+( mksquashfs() { return 1; }; _pack_and_seal "$PACK_FAIL_STAGE" "$PACK_FAIL_OUT" 15 ) >/dev/null 2>&1 || PACK_FAIL_RC=$?
+assert_eq "packaging failure is reported" "1" "$PACK_FAIL_RC"
+assert_false "packaging failure leaves no artifact" test -e "$PACK_FAIL_OUT"
+
 # Cryptography, trailer and publisher fingerprint
 if ! command -v openssl >/dev/null 2>&1; then
     fail "openssl is required for crypto tests"
@@ -1676,7 +1731,7 @@ if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&
             export TXN_CACHE TXN_PKGS TXN_LOG TXN_HASH
             # shellcheck disable=SC2317,SC2329
             _repo_cache() { printf '%s/%s\n' "$TXN_CACHE/repos" "$1"; }
-            # shellcheck disable=SC2329
+            # shellcheck disable=SC2317,SC2329
             _repo_base_url_for() { printf 'file://%s\n' "$TXN_PKGS"; }
             _deps_resolve_plan() {
                 jq -cn --arg h "$TXN_HASH" \
@@ -1818,6 +1873,26 @@ EOF
         assert_eq "e2e explicit downgrade updated the database" "1.0.0" \
             "$(awk -F'|' -v id='io.lpk.downgrade-e2e' '$1==id {print $3; exit}' "$ULPM_DB")"
 
+        ROOTFS_SRC="$E2E_DIR/rootfs-src"
+        ROOTFS_PKG="$E2E_DIR/rootfs-fixture.lpk"
+        mkdir -p "$ROOTFS_SRC/etc" "$ROOTFS_SRC/usr/bin"
+        printf 'NAME=rootfs-fixture\n' > "$ROOTFS_SRC/etc/os-release"
+        printf '#!/bin/sh\nexit 0\n' > "$ROOTFS_SRC/usr/bin/launch.sh"
+        chmod 755 "$ROOTFS_SRC/usr/bin/launch.sh"
+        if cmd_pack --no-scan "$ROOTFS_SRC" rootfs-fixture "$ROOTFS_PKG" 1.0.0 >/dev/null 2>&1; then
+            pass "e2e pack a rootfs fixture"
+        else
+            fail "e2e pack a rootfs fixture"
+        fi
+        assert_eq "e2e packed rootfs manifest type" "rootfs" \
+            "$(unsquashfs -cat "$ROOTFS_PKG" meta/manifest.json 2>/dev/null | jq -r '.type')"
+        assert_eq "e2e packed rootfs entrypoint is absolute" "/usr/bin/launch.sh" \
+            "$(unsquashfs -cat "$ROOTFS_PKG" meta/manifest.json 2>/dev/null | jq -r '.exec')"
+        assert_true "e2e install the packed rootfs" cmd_install "$ROOTFS_PKG"
+        ROOTFS_LOG="$E2E_DIR/bwrap-packed-rootfs.args"
+        assert_true "e2e run the packed rootfs" \
+            _run_fake_sandbox "$ROOTFS_LOG" "$ROOTFS_PKG" --no-gui
+
         _identity_lpk io.lpk.owner-a 1.0.0 "$E2E_DIR/name-owner-a.lpk" e2e-k1 shared-name
         _identity_lpk io.lpk.owner-b 1.0.0 "$E2E_DIR/name-owner-b.lpk" e2e-k2 shared-name
         _identity_lpk io.lpk.owner-a 1.0.1 "$E2E_DIR/name-owner-a2.lpk" e2e-k1 shared-name
@@ -1900,7 +1975,7 @@ sock = socket.socket(socket.AF_UNIX)
 sock.bind(path)
 sock.close()
 PY
-            # shellcheck disable=SC2329
+            # shellcheck disable=SC2317,SC2329
             _run_dbus_sandbox() (
                 local log="$1"
                 shift
