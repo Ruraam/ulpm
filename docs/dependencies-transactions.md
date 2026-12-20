@@ -195,6 +195,23 @@ Old journals that still point to a snapshot under the cache directory remain rec
 
 A rollback failure retains the snapshot and prints its path for manual recovery. Sync failures during snapshot, rollback or commit are errors, not silent success; if a journal removal cannot be made durable, ULPM warns and keeps the snapshot.
 
+### Crash windows
+
+Covered:
+
+- Crash before the journal exists: no tracked state was mutated; an orphan snapshot can be discarded.
+- Crash during commit: the journal and fully fsynced snapshot are recoverable; rollback is verified before the journal is removed.
+- Crash during rollback: the snapshot survives and the next recovery repeats the idempotent restore.
+- Crash after a verified rollback but before cleanup: recovery can run again without changing the restored result.
+
+Not covered:
+
+- Crash after the last package commit but before the journal is removed: recovery will roll back the whole transaction even though all packages were installed. This is fail-closed (no partial state is presented as valid) but can undo a logically completed install.
+- Changes made to tracked directories by other processes or by hand during the transaction. Direct `ulpm install`/`ulpm remove` are refused while a recovery is pending, but ULPM cannot stop arbitrary external writers.
+- Application data under `~/.var/app`, shared runtimes, repository indexes and permission overrides, which are outside the snapshot as listed above.
+
+Snapshot files and directory entries are fsynced before the journal references them. `ulpm transaction abandon` runs under the same transaction lock as recovery and installation.
+
 ## Upgrade transactions
 
 `ulpm upgrade` builds a transaction containing every repository-tracked application with a newer version. If the transaction fails, all upgrades are rolled back.

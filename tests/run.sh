@@ -1116,6 +1116,46 @@ else
     skip "verified self-update (tar or sha256sum not installed)"
 fi
 
+# WAL durability and pending-recovery guards (#39)
+TXN39_WAL_DIR="$ULPM_STATE_HOME/wal"
+mkdir -p "$TXN39_WAL_DIR"
+TXN39_SNAP="$TEST_TMP/txn39-snap"
+mkdir -p "$TXN39_SNAP"
+printf 'data\n' > "$TXN39_SNAP/file"
+assert_true "snapshot sync succeeds normally" _txn_sync_snapshot "$TXN39_SNAP"
+TXN39_RC=0
+( sync_file() { return 1; }; _txn_sync_snapshot "$TXN39_SNAP" ) || TXN39_RC=$?
+assert_eq "snapshot sync failure is reported" "1" "$TXN39_RC"
+
+printf '/nonexistent\n' > "$TXN39_WAL_DIR/pending.wal"
+assert_true "pending transaction journal is detected" _txn_pending_recovery
+PENDING_OUT=""; PENDING_RC=0
+PENDING_OUT="$(cmd_install /does/not/exist 2>&1)" || PENDING_RC=$?
+assert_eq "direct install is refused during pending recovery" "1" "$PENDING_RC"
+case "$PENDING_OUT" in
+    *"recovery is pending"*) pass "direct install explains the pending recovery" ;;
+    *) fail "direct install explains the pending recovery (got: ${PENDING_OUT//$'\n'/ })" ;;
+esac
+PENDING_OUT=""; PENDING_RC=0
+PENDING_OUT="$(cmd_remove no-such-app 2>&1)" || PENDING_RC=$?
+assert_eq "direct remove is refused during pending recovery" "1" "$PENDING_RC"
+case "$PENDING_OUT" in
+    *"recovery is pending"*) pass "direct remove explains the pending recovery" ;;
+    *) fail "direct remove explains the pending recovery (got: ${PENDING_OUT//$'\n'/ })" ;;
+esac
+rm -f -- "$TXN39_WAL_DIR/pending.wal"
+assert_false "pending journal cleared after cleanup" _txn_pending_recovery
+
+ABANDON_LOCK_LOG="$TEST_TMP/abandon-lock.log"
+: > "$ABANDON_LOCK_LOG"
+: > "$TXN39_WAL_DIR/abandon.wal"
+(
+    acquire_lock() { printf 'acquire\n' >> "$ABANDON_LOCK_LOG"; ULPM_LOCK_HELD=1; return 0; }
+    release_lock() { printf 'release\n' >> "$ABANDON_LOCK_LOG"; ULPM_LOCK_HELD=0; }
+    cmd_transaction_abandon abandon >/dev/null 2>&1
+) || true
+assert_eq "abandon acquires the transaction lock" "acquire" "$(head -n 1 "$ABANDON_LOCK_LOG" 2>/dev/null || true)"
+assert_eq "abandon releases the transaction lock" "release" "$(tail -n 1 "$ABANDON_LOCK_LOG" 2>/dev/null || true)"
 # Bounded extraction policy
 if command -v tar >/dev/null 2>&1; then
     EXTRACT_STAGE="$TEST_TMP/extract-stage"
