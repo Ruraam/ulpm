@@ -407,6 +407,136 @@ assert_eq "non-interactive first run uses least privilege" \
     "$(jq -S -c . <<< "$MIN_PERMS")" \
     "$(jq -S -c . <<< "$(_ulpm_consent_resolve io.lpk.unconsented "$CONSENT_REQ" pubfp)")"
 
+# Repository index freshness, anti-replay and revocation (#12)
+# shellcheck source=lib/repo.sh
+source "$ULPM_LIB_DIR/repo.sh"
+_TXN12_OLD_CONFIG="$ULPM_CONFIG_HOME"; _TXN12_OLD_CACHE="$ULPM_CACHE_HOME"
+_TXN12_OLD_CONSENTS="${ULPM_CONSENTS_DIR:-}"
+export ULPM_CONFIG_HOME="$TEST_TMP/repo12-config"
+export ULPM_CACHE_HOME="$TEST_TMP/repo12-cache"
+export ULPM_CONSENTS_DIR="$ULPM_CONFIG_HOME/consents"
+mkdir -p "$ULPM_CONFIG_HOME/repos" "$ULPM_CACHE_HOME/repos" "$ULPM_CONSENTS_DIR"
+REPO12_SRC="$TEST_TMP/repo12-src"
+REPO12_REMOTE="$TEST_TMP/repo12-remote"
+REPO12_REMOTE2="$TEST_TMP/repo12-remote2"
+mkdir -p "$REPO12_SRC" "$REPO12_REMOTE" "$REPO12_REMOTE2"
+ULPM_KEYS_DIR="$TEST_TMP/repo12-keys" cmd_keygen repo-key >/dev/null 2>&1
+REPO12_PRIV="$TEST_TMP/repo12-keys/repo-key.priv"
+REPO12_PUB="$TEST_TMP/repo12-keys/repo-key.pub"
+cp -- "$REPO12_PUB" "$TEST_TMP/repo12-publisher.pub"
+ULPM_KEYS_DIR="$TEST_TMP/repo12-keys2" cmd_keygen repo-key2 >/dev/null 2>&1
+REPO12_PRIV2="$TEST_TMP/repo12-keys2/repo-key2.priv"
+REPO12_PUB2="$TEST_TMP/repo12-keys2/repo-key2.pub"
+cp -- "$REPO12_PUB2" "$TEST_TMP/repo12-publisher2.pub"
+
+_repo12_publish() {
+    local remote="$1" priv="${2:-$REPO12_PRIV}"
+    repo_build_and_sign_index "$REPO12_SRC" "$priv" >/dev/null 2>&1 || return 1
+    cp -- "$REPO12_SRC/index.json" "$REPO12_SRC/index.json.sig" "$remote/" || return 1
+}
+
+_repo12_publish "$REPO12_REMOTE"
+assert_true "add a local test repository" \
+    cmd_repo add testrepo "$REPO12_REMOTE" "$TEST_TMP/repo12-publisher.pub"
+assert_eq "initial sequence is recorded" "1" \
+    "$(jq -r '.last_sequence' "$ULPM_CONFIG_HOME/repos/testrepo.json")"
+
+printf 'https://evil.example/\n' > "$(_repo_cache testrepo)/base-url"
+assert_eq "unsigned cache base-url is ignored" "$REPO12_REMOTE" "$(_repo_base_url_for testrepo)"
+
+ULPM_REPO_INDEX_EXPIRES='2000-01-01T00:00:00Z' _repo12_publish "$REPO12_REMOTE"
+TXN12_RC=0; cmd_repo update testrepo >/dev/null 2>&1 || TXN12_RC=$?
+assert_eq "expired index is refused" "1" "$TXN12_RC"
+
+unset ULPM_REPO_INDEX_EXPIRES
+_repo12_publish "$REPO12_REMOTE"
+assert_true "fresh index is accepted" cmd_repo update testrepo
+
+REPO12_SAVED_SEQ="$TEST_TMP/repo12-seq3"
+mkdir -p "$REPO12_SAVED_SEQ"
+cp -- "$REPO12_REMOTE/index.json" "$REPO12_REMOTE/index.json.sig" "$REPO12_SAVED_SEQ/"
+_repo12_publish "$REPO12_REMOTE"
+assert_true "higher sequence is accepted" cmd_repo update testrepo
+cp -- "$REPO12_SAVED_SEQ/index.json" "$REPO12_SAVED_SEQ/index.json.sig" "$REPO12_REMOTE/"
+TXN12_RC=0; cmd_repo update testrepo >/dev/null 2>&1 || TXN12_RC=$?
+assert_eq "replayed lower sequence is refused" "1" "$TXN12_RC"
+assert_eq "replayed index did not replace the stored sequence" "4" \
+    "$(jq -r '.last_sequence' "$ULPM_CONFIG_HOME/repos/testrepo.json")"
+
+REPO12_GOOD="$TEST_TMP/repo12-good"
+mkdir -p "$REPO12_GOOD"
+cp -- "$REPO12_REMOTE/index.json" "$REPO12_REMOTE/index.json.sig" "$REPO12_GOOD/" 2>/dev/null || true
+_repo12_publish "$REPO12_REMOTE"
+cmd_repo update testrepo >/dev/null 2>&1 || true
+REPO12_CUR_SEQ="$(jq -r '.sequence' "$REPO12_REMOTE/index.json")"
+cp -- "$REPO12_REMOTE/index.json" "$REPO12_REMOTE/index.json.sig" "$REPO12_GOOD/"
+jq --argjson seq "$REPO12_CUR_SEQ" '.sequence = $seq | .base_url = "https://tampered.example/"' \
+    "$REPO12_GOOD/index.json" > "$REPO12_REMOTE/index.json"
+openssl pkeyutl -sign -rawin -inkey "$REPO12_PRIV" -in "$REPO12_REMOTE/index.json" \
+    -out "$REPO12_REMOTE/index.json.sig" 2>/dev/null
+TXN12_RC=0; cmd_repo update testrepo >/dev/null 2>&1 || TXN12_RC=$?
+assert_eq "same sequence with different content is refused" "1" "$TXN12_RC"
+cp -- "$REPO12_GOOD/index.json" "$REPO12_GOOD/index.json.sig" "$REPO12_REMOTE/"
+
+_repo12_publish "$REPO12_REMOTE2" "$REPO12_PRIV2"
+assert_true "add a second repository for legacy migration" \
+    cmd_repo add legacyrepo "$REPO12_REMOTE2" "$TEST_TMP/repo12-publisher2.pub"
+jq 'del(.last_sequence, .last_index_sha256)' "$ULPM_CONFIG_HOME/repos/legacyrepo.json" > "$ULPM_CONFIG_HOME/repos/legacyrepo.tmp" \
+    && mv -f -- "$ULPM_CONFIG_HOME/repos/legacyrepo.tmp" "$ULPM_CONFIG_HOME/repos/legacyrepo.json"
+jq 'del(.sequence)' "$REPO12_REMOTE2/index.json" > "$REPO12_REMOTE2/index.legacy"
+openssl pkeyutl -sign -rawin -inkey "$REPO12_PRIV2" -in "$REPO12_REMOTE2/index.legacy" \
+    -out "$REPO12_REMOTE2/index.legacy.sig" 2>/dev/null
+cp -- "$REPO12_REMOTE2/index.legacy" "$REPO12_REMOTE2/index.json"
+cp -- "$REPO12_REMOTE2/index.legacy.sig" "$REPO12_REMOTE2/index.json.sig"
+TXN12_RC=0; cmd_repo update legacyrepo >/dev/null 2>&1 || TXN12_RC=$?
+assert_eq "legacy index without sequence is refused" "1" "$TXN12_RC"
+assert_true "legacy index is accepted only with explicit adoption" \
+    cmd_repo update legacyrepo --adopt-legacy-index
+assert_eq "legacy adoption pins sequence zero" "0" \
+    "$(jq -r '.last_sequence' "$ULPM_CONFIG_HOME/repos/legacyrepo.json")"
+
+assert_false "HTTP repository add requires explicit opt-in" \
+    cmd_repo add httprepo 'http://example.invalid/repo' "$TEST_TMP/repo12-publisher.pub"
+
+REPO12_REVOKED_KEY='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+printf '{"keys":["%s"],"packages":[{"id":"io.lpk.bad","version":"1.0.0","arch":"all"}]}\n' \
+    "$REPO12_REVOKED_KEY" > "$REPO12_SRC/revocations.json"
+_repo12_publish "$REPO12_REMOTE2" "$REPO12_PRIV2"
+assert_true "index with revocations is accepted" cmd_repo update legacyrepo
+assert_true "revoked key is recorded" _ulpm_key_is_revoked "$REPO12_REVOKED_KEY"
+assert_true "revoked package version is recorded" _ulpm_package_is_revoked io.lpk.bad 1.0.0 all
+
+REPO12_PRE_REVOCATION="$TEST_TMP/repo12-pre-revocation"
+mkdir -p "$REPO12_PRE_REVOCATION"
+cp -- "$REPO12_REMOTE2/index.json" "$REPO12_REMOTE2/index.json.sig" "$REPO12_PRE_REVOCATION/"
+rm -f "$REPO12_SRC/revocations.json"
+_repo12_publish "$REPO12_REMOTE2" "$REPO12_PRIV2"
+cmd_repo update legacyrepo >/dev/null 2>&1 || true
+assert_true "revocation survives a later index that omits it" _ulpm_key_is_revoked "$REPO12_REVOKED_KEY"
+cp -- "$REPO12_PRE_REVOCATION/index.json" "$REPO12_PRE_REVOCATION/index.json.sig" "$REPO12_REMOTE2/"
+TXN12_RC=0; cmd_repo update legacyrepo >/dev/null 2>&1 || TXN12_RC=$?
+assert_eq "replaying a pre-revocation index is refused" "1" "$TXN12_RC"
+assert_true "replayed index cannot undo a revocation" _ulpm_key_is_revoked "$REPO12_REVOKED_KEY"
+
+_count_trusted_fp() {
+    local fp="$1" f n=0
+    shopt -s nullglob
+    for f in "$ULPM_CONFIG_HOME/trusted_keys"/*.pub; do
+        [[ -f "$f" && ! -L "$f" ]] || continue
+        [[ "$(_repo_get_fingerprint "$f")" == "$fp" ]] && n=$((n + 1))
+    done
+    shopt -u nullglob
+    printf '%s\n' "$n"
+}
+REPO12_FP="$(_repo_get_fingerprint "$TEST_TMP/repo12-publisher.pub")"
+REPO12_TRUSTED_BEFORE="$(_count_trusted_fp "$REPO12_FP")"
+assert_true "repository key is trusted before removal" test "$REPO12_TRUSTED_BEFORE" -gt 0
+assert_true "remove the test repository" cmd_repo remove testrepo
+assert_eq "repo remove revokes the trusted key copy" "0" "$(_count_trusted_fp "$REPO12_FP")"
+
+export ULPM_CONFIG_HOME="$_TXN12_OLD_CONFIG"
+export ULPM_CACHE_HOME="$_TXN12_OLD_CACHE"
+export ULPM_CONSENTS_DIR="$_TXN12_OLD_CONSENTS"
 # Transaction recovery durability (#10)
 _TXN10_OLD_STATE="${ULPM_STATE_HOME:-}"; _TXN10_OLD_CACHE="${ULPM_CACHE_HOME:-}"
 _TXN10_OLD_CONFIG="${ULPM_CONFIG_HOME:-}"; _TXN10_OLD_DATA="${ULPM_DATA_HOME:-}"
@@ -516,7 +646,10 @@ _commit_crash_test() (
     h1="$(sha256sum "$root/pkgs/one.lpk" | awk '{print $1}')"
     h2="$(sha256sum "$root/pkgs/two.lpk" | awk '{print $1}')"
 
+    # shellcheck disable=SC2317,SC2329
     _repo_cache() { printf '%s/%s\n' "$root/cache/repos" "$1"; }
+    # shellcheck disable=SC2329
+    _repo_base_url_for() { printf 'file://%s\n' "$root/pkgs"; }
     _deps_resolve_plan() {
         printf '{"id":"one","name":"one","version":"1.0.0","arch":"all","repo":"r","file":"one.lpk","sha256":"%s","constraint":"*"}\n' "$h1"
         printf '{"id":"two","name":"two","version":"1.0.0","arch":"all","repo":"r","file":"two.lpk","sha256":"%s","constraint":"*"}\n' "$h2"
@@ -533,6 +666,7 @@ _commit_crash_test() (
     cmd_install() {
         local id
         id="$(cat -- "$1")"
+        printf '%s\n' "$id" >> "$root/commit.log"
         mkdir -p "$ULPM_APPS_DIR/$id"
         printf '%s\n' "$id" > "$ULPM_APPS_DIR/$id/marker"
         printf '%s|%s|1.0.0|1|local|fp\n' "$id" "$id" >> "$ULPM_DB"
@@ -542,6 +676,7 @@ _commit_crash_test() (
     cmd_repo() { return 0; }
 
     ULPM_SKIP_REPO_REFRESH=1 cmd_transaction install app >/dev/null 2>&1 && return 1
+    [[ "$(tr '\n' ' ' < "$root/commit.log" 2>/dev/null)" == "one two " ]] || return 1
     [[ ! -e "$ULPM_DB" ]] || return 1
     [[ ! -e "$ULPM_APPS_DIR/one" ]] || return 1
     compgen -G "$ULPM_STATE_HOME/wal/*.wal" >/dev/null && return 1
@@ -771,9 +906,11 @@ if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&
         TXN_LOG="$TXN_DIR/installed.log"
         mkdir -p "$TXN_PKGS" "$TXN_CACHE/repos/r" "$TXN_DIR/apps" "$TXN_DIR/data" "$TXN_DIR/state"
         printf 'lib9-1.0.0\n' > "$TXN_PKGS/lib9.lpk"
-        printf 'file://%s\n' "$TXN_PKGS" > "$TXN_CACHE/repos/r/base-url"
+        printf '{"format":"ulpm-repository-v1","generated":"2026-01-01T00:00:00Z","sequence":1,"base_url":"file://%s","packages":[]}\n' \
+            "$TXN_PKGS" > "$TXN_CACHE/repos/r/index.json"
         TXN_HASH="$(sha256sum "$TXN_PKGS/lib9.lpk" | awk '{print $1}')"
         TXN_OK=0
+        # shellcheck disable=SC2030
         (
             export ULPM_DB="$TXN_DIR/installed.db"
             export ULPM_APPS_DIR="$TXN_DIR/apps"
@@ -784,7 +921,10 @@ if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&
             export ULPM_STATE_HOME="$TXN_DIR/state"
             export XDG_DATA_HOME="$TXN_DIR/data"
             export TXN_CACHE TXN_PKGS TXN_LOG TXN_HASH
+            # shellcheck disable=SC2317,SC2329
             _repo_cache() { printf '%s/%s\n' "$TXN_CACHE/repos" "$1"; }
+            # shellcheck disable=SC2329
+            _repo_base_url_for() { printf 'file://%s\n' "$TXN_PKGS"; }
             _deps_resolve_plan() {
                 jq -cn --arg h "$TXN_HASH" \
                     '{id:"lib9",name:"lib9",version:"1.0.0",arch:"all",repo:"r",file:"lib9.lpk",sha256:$h,constraint:"*"}'
@@ -907,6 +1047,22 @@ EOF
             grep -Fq -- "$HOME/.var/app/io.lpk.ephemeral-e2e" "$ID_C_LOG"
         assert_eq "e2e ephemeral data is cleaned up after run" "" \
             "$(find "$EPH_RUNTIME" -maxdepth 1 -name 'ulpm-ephemeral-*' -print 2>/dev/null)"
+        _identity_lpk io.lpk.downgrade-e2e 2.0.0 "$E2E_DIR/down-a.lpk" e2e-k1
+        _identity_lpk io.lpk.downgrade-e2e 1.0.0 "$E2E_DIR/down-b.lpk" e2e-k1
+        assert_true "e2e install the newer version before downgrade" cmd_install "$E2E_DIR/down-a.lpk"
+        DOWN_OUT=""; DOWN_RC=0
+        DOWN_OUT="$(cmd_install "$E2E_DIR/down-b.lpk" 2>&1)" || DOWN_RC=$?
+        assert_eq "e2e downgrade is refused by default" "1" "$DOWN_RC"
+        case "$DOWN_OUT" in
+            *"Refusing to downgrade"*) pass "e2e downgrade refusal is explicit" ;;
+            *) fail "e2e downgrade refusal is explicit (got: ${DOWN_OUT//$'\n'/ })" ;;
+        esac
+        assert_true "e2e downgrade is allowed per operation" \
+            cmd_install --allow-downgrade "$E2E_DIR/down-b.lpk"
+        # shellcheck disable=SC2031
+        assert_eq "e2e explicit downgrade updated the database" "1.0.0" \
+            "$(awk -F'|' -v id='io.lpk.downgrade-e2e' '$1==id {print $3; exit}' "$ULPM_DB")"
+
         # --strict is a ceiling that consent cannot widen, including rootfs.
         STRICT_STAGE="$E2E_DIR/stage-strict-rootfs"
         STRICT_PKG="$E2E_DIR/strict-rootfs-1.0.0.lpk"

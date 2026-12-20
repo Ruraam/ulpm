@@ -29,7 +29,7 @@ Names are matched case-insensitively as a fallback in `run` and `remove`.
 ### `install`
 
 ```bash
-ulpm install [--repo <name>] [--reinstall] [--dry-run] [--accept-permissions] <target>
+ulpm install [--repo <name>] [--reinstall] [--dry-run] [--accept-permissions] [--allow-downgrade] <target>
 ```
 
 | Option | Description |
@@ -38,6 +38,7 @@ ulpm install [--repo <name>] [--reinstall] [--dry-run] [--accept-permissions] <t
 | `--reinstall` | Reinstall even if the same version is already installed |
 | `--dry-run` | Resolve and report without downloading or changing state |
 | `--accept-permissions` | Grant the package's requested permissions without prompting (otherwise an interactive install asks, and a non-interactive install defers to first run) |
+| `--allow-downgrade` | Allow installing a version older than the installed one (refused by default) |
 
 Targets:
 
@@ -292,17 +293,17 @@ ulpm repo <action> [arguments]
 | Action | Syntax | Description |
 | :--- | :--- | :--- |
 | `list` | `ulpm repo list` | List configured repositories and enabled state |
-| `add` | `ulpm repo add <name> <url> <public-key.pub>` | Add and verify a repository; pins the key |
-| `remove`, `rm` | `ulpm repo remove <name>` | Remove configuration, pinned key and cache |
+| `add` | `ulpm repo add <name> <url> <public-key.pub> [--allow-http]` | Add and verify a repository; pins the key |
+| `remove`, `rm` | `ulpm repo remove <name>` | Remove configuration, pinned key and cache; revokes the key copy it trusted |
 | `enable` | `ulpm repo enable <name>` | Enable a repository |
 | `disable` | `ulpm repo disable <name>` | Disable a repository |
-| `update`, `refresh` | `ulpm repo update [name]` | Fetch and verify indexes |
+| `update`, `refresh` | `ulpm repo update [name] [--adopt-legacy-index]` | Fetch and verify indexes; the flag is the explicit one-time migration for legacy indexes |
 | `verify` | `ulpm repo verify [name]` | Re-verify cached indexes |
 | `search` | `ulpm repo search <query>` | Search cached indexes; refreshes first |
 | `install` | `ulpm repo install <app-id> [repo]` | Install through the transaction engine |
 | `index`, `create-index` | `ulpm repo index <directory> <private-key>` | Create and sign `index.json` |
 
-`add` accepts an HTTPS URL or a local directory. The public key is validated as Ed25519, its fingerprint is stored, the index is downloaded and verified, and the key is added to the LPK trust store.
+`add` accepts an HTTPS URL, an HTTP URL only with `--allow-http`, or a local directory. The public key is validated as Ed25519, its fingerprint is stored, the index is downloaded and verified (signature, freshness, sequence), and the key is added to the LPK trust store.
 
 ### `deps`
 

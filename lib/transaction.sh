@@ -357,6 +357,7 @@ cmd_transaction() {
     esac
 
     local preferred_repo=''
+    local allow_downgrade=0
     local -a roots=()
     while (( $# )); do
         case "$1" in
@@ -367,6 +368,10 @@ cmd_transaction() {
                 }
                 preferred_repo="$2"
                 shift 2
+                ;;
+            --allow-downgrade)
+                allow_downgrade=1
+                shift
                 ;;
             --*)
                 error "Unknown transaction option: $1"
@@ -518,7 +523,25 @@ cmd_transaction() {
         file="$(jq -r '.file' <<< "$entry")"
         hash="$(jq -r '.sha256' <<< "$entry")"
         constraint="$(jq -r '.constraint // "*"' <<< "$entry")"
-        base="$(head -n 1 "$(_repo_cache "$repo")/base-url" 2>/dev/null | tr -d '\r\n' || true)"
+        local entry_arch installed_v cmp_down=0
+        entry_arch="$(jq -r '.arch // "all"' <<< "$entry")"
+        if _ulpm_package_is_revoked "$id" "$version" "$entry_arch"; then
+            rm -rf -- "$work" "$snap"
+            release_lock
+            error "Refusing '$id' $version ($entry_arch): this version is revoked."
+            return 1
+        fi
+        installed_v="$(_deps_installed_version "$id" 2>/dev/null || true)"
+        if [[ -n "$installed_v" && "$installed_v" != "$version" ]]; then
+            semver_compare "$installed_v" "$version" || cmp_down=$?
+            if (( cmp_down == 1 )) && (( allow_downgrade == 0 )); then
+                rm -rf -- "$work" "$snap"
+                release_lock
+                error "Refusing to downgrade '$id' from $installed_v to $version without --allow-downgrade."
+                return 1
+            fi
+        fi
+        base="$(_repo_base_url_for "$repo" 2>/dev/null | head -n 1 | tr -d '\r\n')"
         [[ -n "$base" ]] || {
             rm -rf -- "$work"
             release_lock
@@ -732,12 +755,14 @@ cmd_transaction() {
     trap '_txn_handler HUP' HUP
 
     local idx=0 rc=0
+    local -a commit_args=()
+    (( allow_downgrade )) && commit_args+=(--allow-downgrade)
     for id in "${TXN_IDS[@]}"; do
         repo="${PKG_REPOS[$idx]}"
         pkg="${PKG_FILES[$idx]}"
         version="${PKG_VERSIONS[$idx]}"
         info "Committing $id ($version) from '$repo'..."
-        if INSTALL_ORIGIN="repo:$repo/$id" ULPM_TRANSACTION_ACTIVE=1 cmd_install "$pkg"; then
+        if INSTALL_ORIGIN="repo:$repo/$id" ULPM_TRANSACTION_ACTIVE=1 cmd_install "${commit_args[@]}" "$pkg"; then
             :
         else
             rc=$?
