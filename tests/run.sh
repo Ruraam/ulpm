@@ -379,7 +379,12 @@ assert_false "pack desktop-compat is not the silent default" \
 # Authoritative manifest validation
 VALID_MANIFEST='{"format_version":5,"id":"io.lpk.valid","name":"valid","version":"1.2.3","arch":"arm64","exec":"bin/main","type":"app","dependencies":["io.lpk.sdk>=2.0.0",{"id":"io.lpk.runtime","version":"<=3.1"}],"runtime":"org.example.runtime","runtime_abi":"glibc-2.39","shared":false,"permissions":{"network":true},"compat_profile":"desktop-compat","description":"demo","chromium":false,"launch":{"mode":"auto","session_cmd":["--foo","bar"]}}'
 assert_eq "valid manifest is returned unchanged" "$VALID_MANIFEST" "$(manifest_validate_json "$VALID_MANIFEST" 2>/dev/null)"
-assert_true "empty manifest object is structurally valid" manifest_validate_json '{}'
+assert_false "empty manifest object is rejected" manifest_validate_json '{}'
+assert_false "manifest with an empty id and no name is rejected" manifest_validate_json '{"id":""}'
+assert_true "manifest with only a non-empty name is accepted" manifest_validate_json '{"name":"onlyname"}'
+assert_true "launch mode without session_cmd is accepted" manifest_validate_json '{"name":"x","launch":{"mode":"auto"}}'
+assert_false "invalid launch.session_cmd type is rejected" manifest_validate_json '{"name":"x","launch":{"session_cmd":42}}'
+assert_false "invalid launch.session_cmd array element is rejected" manifest_validate_json '{"name":"x","launch":{"session_cmd":["ok",1]}}'
 assert_false "reject unknown top-level manifest field" \
     manifest_validate_json '{"id":"io.lpk.x","unexpected":true}'
 assert_false "reject unknown permission field" \
@@ -391,12 +396,12 @@ assert_false "reject unknown custom bind field" \
 assert_false "reject invalid format_version" manifest_validate_json '{"format_version":99}'
 assert_false "reject non-integer format_version" manifest_validate_json '{"format_version":1.5}'
 assert_false "reject unknown architecture" manifest_validate_json '{"arch":"toaster"}'
-assert_true "accept a documented architecture alias" manifest_validate_json '{"arch":"noarch"}'
+assert_true "accept a documented architecture alias" manifest_validate_json '{"name":"x","arch":"noarch"}'
 assert_false "reject absolute exec for an app" manifest_validate_json '{"type":"app","exec":"/usr/bin/demo"}'
-assert_true "accept absolute exec for a rootfs" manifest_validate_json '{"type":"rootfs","exec":"/usr/bin/demo"}'
+assert_true "accept absolute exec for a rootfs" manifest_validate_json '{"name":"x","type":"rootfs","exec":"/usr/bin/demo"}'
 assert_false "reject exec traversal" manifest_validate_json '{"exec":"bin/../etc/passwd"}'
 assert_false "reject malformed dependency string" manifest_validate_json '{"dependencies":["io.lpk.x>="]}'
-assert_true "accept constrained dependency string" manifest_validate_json '{"dependencies":["io.lpk.x>=1.0.0"]}'
+assert_true "accept constrained dependency string" manifest_validate_json '{"name":"x","dependencies":["io.lpk.x>=1.0.0"]}'
 assert_false "reject unknown dependency object field" \
     manifest_validate_json '{"dependencies":[{"id":"io.lpk.x","version":">=1","repo":"other"}]}'
 assert_false "reject runtime path traversal" manifest_validate_json '{"runtime":"../host"}'
