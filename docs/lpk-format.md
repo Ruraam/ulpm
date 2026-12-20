@@ -141,6 +141,20 @@ For application packages, the sandbox looks for the manifest `exec` path, then `
 5. `usr/bin/<name>`
 6. The first executable identified by `file` in the payload
 
+## Extraction limits
+
+Archive and member reads are bounded on every path:
+
+| Limit | Default | Variable |
+| :--- | :--- | :--- |
+| Archive entries | 100000 | `ULPM_ARCHIVE_MAX_FILES` |
+| Expanded archive bytes | 8 GiB | `ULPM_ARCHIVE_MAX_BYTES` |
+| Manifest bytes | 16 MiB | `ULPM_MANIFEST_MAX_BYTES` |
+| Icon bytes | 32 MiB | `ULPM_ICON_MAX_BYTES` |
+| AppImage source bytes | 8 GiB | `ULPM_APPIMAGE_MAX_BYTES` |
+
+TAR and ZIP extraction reject absolute/`..` paths, symlinks, hardlinks, device nodes and FIFOs, enforce the file/byte caps while writing, strip setuid/setgid bits, and never fall back to an unbounded `tar`/`unzip`. AppImage extraction checks the source size and the listed payload size/count before `unsquashfs`. Manifest and icon reads are capped even during `inspect`.
+
 ## Permissions reference
 
 Permissions are declarative requests. Local overrides are merged on top, then the user consents; without consent the least-privilege defaults apply.

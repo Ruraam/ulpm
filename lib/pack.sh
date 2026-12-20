@@ -187,19 +187,8 @@ except Exception as exc:
     print("Safe ZIP extraction failed: {}".format(exc), file=sys.stderr)
     sys.exit(1)
 PY
-    elif command -v unzip >/dev/null 2>&1; then
-        local entry
-        while IFS= read -r entry; do
-            case "$entry" in
-                /*|../*|*/../*|..|*\\*)
-                    error "Unsafe ZIP entry path detected: $entry"
-                    return 1
-                    ;;
-            esac
-        done < <(unzip -Z1 "$src" 2>/dev/null) || return 1
-        unzip -q -o "$src" -d "$dest"
     else
-        error "Extraction failed: neither 'python3' nor 'unzip' is available."
+        error "Safe ZIP extraction requires python3; refusing the unbounded unzip fallback."
         return 1
     fi
 }
@@ -220,7 +209,25 @@ extract_any_payload() {
         cp -a -- "$src/." "$dest/"
     elif [[ "$src" =~ \.(appimage|AppImage)$ ]]; then
         check_dependencies unsquashfs || return 1
-        local extracted=false
+        local extracted=false app_size max_app listing nfiles total max_files max_bytes
+        max_app="${ULPM_APPIMAGE_MAX_BYTES:-8589934592}"
+        [[ "$max_app" =~ ^[0-9]+$ ]] && (( max_app > 0 )) || max_app=8589934592
+        app_size="$(stat -c '%s' -- "$src" 2>/dev/null || printf '0')"
+        if [[ ! "$app_size" =~ ^[0-9]+$ ]] || (( app_size > max_app )); then
+            error "AppImage exceeds the ${max_app}-byte limit: $src"
+            return 1
+        fi
+        max_files="${ULPM_ARCHIVE_MAX_FILES:-100000}"
+        max_bytes="${ULPM_ARCHIVE_MAX_BYTES:-8589934592}"
+        listing="$(unsquashfs -ll "$src" 2>/dev/null)" || {
+            error "Could not list the AppImage payload: $src"
+            return 1
+        }
+        read -r nfiles total < <(awk 'NR > 1 {n++; sum += $3} END {print n + 0, sum + 0}' <<< "$listing")
+        if (( nfiles > max_files || total > max_bytes )); then
+            error "AppImage payload exceeds extraction limits (${nfiles} files, ${total} bytes)."
+            return 1
+        fi
 
         if command -v readelf >/dev/null 2>&1; then
             local sq_off
@@ -254,48 +261,90 @@ extract_any_payload() {
             _deb_extract_archive "$src" "$dest" || return 1
         elif command -v dpkg-deb >/dev/null 2>&1; then
             dpkg-deb -x "$src" "$dest" || return 1
-        elif command -v ar >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
-            local data_tar
-            data_tar="$(ar t "$src" 2>/dev/null | grep '^data\.tar' | head -n 1)"
-            [[ -n "$data_tar" ]] || return 1
-            ar p "$src" "$data_tar" | tar -xf - -C "$dest" --no-same-owner 2>/dev/null || return 1
         else
-            error "Extraction failed: neither 'dpkg-deb' nor 'ar'/'tar' available."
+            error "Extraction failed: no bounded .deb extractor is available (dpkg-deb or the ULPM deb module)."
             return 1
         fi
     elif [[ "$src" =~ \.tar(\..*)?$|\.tgz$ ]]; then
         if command -v python3 >/dev/null 2>&1; then
             python3 - "$src" "$dest" <<'PY' || return 1
-import os, pathlib, sys, tarfile
+import os
+import pathlib
+import stat
+import sys
+import tarfile
+
 archive, destination = sys.argv[1], os.path.realpath(sys.argv[2])
 os.makedirs(destination, exist_ok=True)
-def target_for(name):
-    path = pathlib.PurePosixPath(name.replace("\\", "/"))
-    if not name or "\x00" in name or path.is_absolute() or any(part in ("", ".", "..") for part in path.parts):
+max_files = int(os.environ.get("ULPM_ARCHIVE_MAX_FILES", "100000"))
+max_bytes = int(os.environ.get("ULPM_ARCHIVE_MAX_BYTES", str(8 * 1024**3)))
+
+def safe_target(name):
+    name = name.replace("\\", "/")
+    path = pathlib.PurePosixPath(name)
+    if (not name or "\x00" in name or path.is_absolute()
+        or any(part in ("", ".", "..") for part in path.parts)
+        or (len(name) > 1 and name[1] == ":")):
         raise ValueError("unsafe TAR path: " + repr(name))
     target = os.path.realpath(os.path.join(destination, *path.parts))
     if target != destination and not target.startswith(destination + os.sep):
         raise ValueError("TAR entry escapes destination: " + name)
     return target
+
+def check_parent(target):
+    current = os.path.dirname(target)
+    while current != destination and current.startswith(destination + os.sep):
+        if os.path.islink(current):
+            raise ValueError("symlink ancestor in extraction path: " + current)
+        current = os.path.dirname(current)
+
 try:
     with tarfile.open(archive, "r:*") as tf:
-        for member in tf.getmembers():
-            target = target_for(member.name.rstrip("/"))
+        members = tf.getmembers()
+        if len(members) > max_files:
+            raise ValueError("archive contains too many files")
+        for member in members:
+            target = safe_target(member.name.rstrip("/"))
             if member.isdir():
+                check_parent(target)
+                if os.path.islink(target):
+                    raise ValueError("directory entry is a symlink: " + member.name)
                 os.makedirs(target, exist_ok=True)
             elif member.isfile():
+                check_parent(target)
                 os.makedirs(os.path.dirname(target), exist_ok=True)
-                with open(target, "wb") as out, tf.extractfile(member) as inp:
-                    out.write(inp.read())
-                os.chmod(target, member.mode & 0o777)
-            elif member.issym():
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                os.symlink(member.linkname, target)
+                if os.path.lexists(target):
+                    if os.path.isdir(target) and not os.path.islink(target):
+                        raise ValueError("file conflicts with directory: " + member.name)
+                    os.unlink(target)
+                written = 0
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as out, tf.extractfile(member) as inp:
+                        while True:
+                            chunk = inp.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > max_bytes:
+                                raise ValueError("TAR expansion exceeds configured size limit")
+                            out.write(chunk)
+                    os.chmod(target, (member.mode & 0o777) & ~0o6000)
+                except Exception:
+                    try:
+                        os.unlink(target)
+                    except OSError:
+                        pass
+                    raise
+            else:
+                raise ValueError("symlink/special TAR entry is forbidden: " + member.name)
 except Exception as exc:
+    print("Safe TAR extraction failed: {}".format(exc), file=sys.stderr)
     sys.exit(1)
 PY
         else
-            tar -xf "$src" -C "$dest" --no-same-owner 2>/dev/null || tar -xf "$src" -C "$dest" || return 1
+            error "Safe TAR extraction requires python3; refusing the unbounded tar fallback."
+            return 1
         fi
         chmod -R u+w -- "$dest" 2>/dev/null || true
     elif [[ "$src" =~ \.zip$ ]]; then
@@ -720,11 +769,19 @@ cmd_pack() {
 # ------------------------------------------------------------------------------
 
 read_package_manifest() {
-    local package="${1:-}"
+    local package="${1:-}" cap tmp manifest=""
     check_dependencies unsquashfs jq || return 1
-    local manifest=""
-    manifest="$(unsquashfs -cat "$package" meta/manifest.json 2>/dev/null)" || \
-    manifest="$(unsquashfs -cat "$package" lpk.json 2>/dev/null)" || return 1
+    cap="$(_ulpm_manifest_cap)"
+    tmp="$(mktemp "${TMPDIR:-/tmp}/ulpm-manifest.XXXXXX")" || return 1
+    if ulpm_read_member_capped "$package" meta/manifest.json "$cap" "$tmp"; then
+        manifest="$(cat -- "$tmp")"
+    elif ulpm_read_member_capped "$package" lpk.json "$cap" "$tmp"; then
+        manifest="$(cat -- "$tmp")"
+    else
+        rm -f -- "$tmp"
+        return 1
+    fi
+    rm -f -- "$tmp"
     jq -e 'type == "object"' <<< "$manifest" >/dev/null 2>&1 || return 1
     printf '%s\n' "$manifest"
 }
@@ -744,13 +801,10 @@ cmd_inspect() {
         esac
     fi
 
-    check_dependencies unsquashfs jq || return 1
-    manifest="$(unsquashfs -cat "$package" meta/manifest.json 2>/dev/null)" || \
-    manifest="$(unsquashfs -cat "$package" lpk.json 2>/dev/null)" || {
+    manifest="$(read_package_manifest "$package")" || {
         error 'Could not read package manifest.'
         return 1
     }
-    jq -e 'type == "object"' <<< "$manifest" >/dev/null 2>&1 || { error 'Invalid package manifest.'; return 1; }
     manifest_validate_json "$manifest" >/dev/null || return 1
     printf '%s\n' "$manifest" | jq .
 }

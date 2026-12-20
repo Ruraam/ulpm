@@ -441,29 +441,43 @@ _ulpm_permissions_describe() {
          else empty end),
         (if (.dbus.session.talk | length) > 0 then
             "  dbus talk: " + (.dbus.session.talk | join(", "))
+         else empty end),
+        (if (.dbus.session.own | length) > 0 then
+            "  dbus own: " + (.dbus.session.own | join(", "))
+         else empty end),
+        (if .gui then
+            "  dbus defaults (gui): own org.mpris.MediaPlayer2.*; talk notifications, screensaver, power inhibit, portals, StatusNotifierWatcher",
+            "  gui grants X11 and Wayland sockets; X11 has no per-window isolation (--strict keeps Wayland only)"
          else empty end)
-    ' <<< "$json" 2>/dev/null || true
+    ' <<< "$json" 2>/dev/null | cat -v || true
+}
+
+_ulpm_consent_text() {
+    local app_id="${1:-}" requested="${2:-}" profile="${3:-}" publisher="${4:-}" mode="${5:-app}"
+    local dl_mode dl_target=""
+    dl_mode="$(jq -r '.filesystem.downloads // "none"' <<< "$requested" 2>/dev/null || printf 'none')"
+    if [[ "$dl_mode" != "none" ]] && declare -F resolve_host_downloads_dir >/dev/null 2>&1; then
+        dl_target="$(resolve_host_downloads_dir 2>/dev/null || true)"
+    fi
+    printf '\n[ulpm] Permissions requested by %s:\n' "$app_id"
+    _ulpm_permissions_describe "$requested"
+    if [[ "$dl_mode" != "none" ]]; then
+        printf '  downloads (%s) resolved target: %s\n' "$dl_mode" "${dl_target:-<unavailable or refused>}"
+    fi
+    [[ -n "$profile" ]] && printf '  explicit compatibility profile: %s\n' "$profile"
+    [[ -n "$publisher" ]] && printf '  publisher fingerprint: %s\n' "$publisher"
+    if [[ "$mode" == "rootfs" ]]; then
+        printf '  execution mode: rootfs (host-root namespace; filesystem.home and manifest custom binds are not applied)\n'
+    fi
+    printf 'Grant these permissions? [y/N] '
 }
 
 # Ask the user to grant the requested permissions. Only an interactive
 # terminal gets a prompt; everything else declines (least privilege).
 _ulpm_consent_ask() {
-    local app_id="${1:-}" requested="${2:-}" profile="${3:-}" tty=/dev/tty answer
-    local dl_mode dl_target=""
+    local app_id="${1:-}" requested="${2:-}" profile="${3:-}" publisher="${4:-}" mode="${5:-app}" tty=/dev/tty answer
     [[ -t 0 && -r "$tty" ]] || return 1
-    dl_mode="$(jq -r '.filesystem.downloads // "none"' <<< "$requested" 2>/dev/null || printf 'none')"
-    if [[ "$dl_mode" != "none" ]] && declare -F resolve_host_downloads_dir >/dev/null 2>&1; then
-        dl_target="$(resolve_host_downloads_dir 2>/dev/null || true)"
-    fi
-    {
-        printf '\n[ulpm] Permissions requested by %s:\n' "$app_id"
-        _ulpm_permissions_describe "$requested"
-        if [[ "$dl_mode" != "none" ]]; then
-            printf '  downloads (%s) resolved target: %s\n' "$dl_mode" "${dl_target:-<unavailable or refused>}"
-        fi
-        [[ -n "$profile" ]] && printf '  explicit compatibility profile: %s\n' "$profile"
-        printf 'Grant these permissions? [y/N] '
-    } > "$tty"
+    _ulpm_consent_text "$app_id" "$requested" "$profile" "$publisher" "$mode" > "$tty"
     IFS= read -r answer < "$tty" || return 1
     case "${answer,,}" in
         y|yes|o|oui) return 0 ;;
@@ -474,12 +488,12 @@ _ulpm_consent_ask() {
 # Resolve the granted set for a run: valid stored consent, else an interactive
 # prompt, else least privilege. Never grants implicitly.
 _ulpm_consent_resolve() {
-    local app_id="${1:-}" requested="${2:-}" publisher="${3:-unknown}" profile="${4:-}" granted
+    local app_id="${1:-}" requested="${2:-}" publisher="${3:-unknown}" profile="${4:-}" mode="${5:-app}" granted
     if granted="$(_ulpm_consent_load "$app_id" "$requested" "$publisher")"; then
         printf '%s\n' "$granted"
         return 0
     fi
-    if _ulpm_consent_ask "$app_id" "$requested" "$profile"; then
+    if _ulpm_consent_ask "$app_id" "$requested" "$profile" "$publisher" "$mode"; then
         _ulpm_consent_write "$app_id" "$requested" "$publisher" "$profile" || return 1
         printf '%s\n' "$requested"
         return 0

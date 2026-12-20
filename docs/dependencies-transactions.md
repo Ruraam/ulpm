@@ -91,7 +91,8 @@ Resolution behavior:
 - Architecture must match the host or be `all`/`any`.
 - A dependency cycle is reported and aborts resolution.
 - Dependencies are ordered before their dependents.
-- `--repo <name>` restricts the first root and its whole dependency chain to that repository. A dependency available only elsewhere is an error, not a silent fallback.
+- `--repo <name>` restricts every requested root and its whole dependency chain to that repository. A dependency available only elsewhere is an error, not a silent fallback.
+- Without `--repo`, each root is resolved from the repository that provides it, and that repository is kept for its whole dependency chain. A repository added for one application does not silently supply its dependencies.
 
 `deps resolve` is a planning command. Use `transaction install` or `repo install` to apply it.
 
@@ -148,7 +149,7 @@ Explicitly outside this snapshot, with justification:
 
 ### `--repo`
 
-`--repo <name>` constrains resolution of the first requested package and its dependency chain to the named repository. It requires a valid repository name.
+`--repo <name>` constrains resolution of every requested root and its dependency chain to the named repository. It requires a valid repository name. Without it, each root's repository is kept for that root's dependency chain.
 
 ### After a crash
 
