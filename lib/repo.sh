@@ -202,26 +202,22 @@ _repo_check_sequence() {
 }
 
 _ulpm_revocations_merge_index() {
-    local index="$1" file current merged tmp dir
-    file="$(_repo_revocations_file)"
-    dir="$(dirname -- "$file")"
-    mkdir -p -- "$dir" || return 1
-    current='{"keys":[],"packages":[]}'
-    if [[ -e "$file" ]]; then
-        [[ -f "$file" && ! -L "$file" ]] || { error "Refusing unsafe revocation store: $file"; return 1; }
-        current="$(jq -c '.' "$file" 2>/dev/null)" || { error "Corrupted revocation store: $file"; return 1; }
-    fi
+    local index="$1" issuer="${2:-}" current incoming merged
+    [[ -n "$issuer" ]] || { error "Revocation issuer fingerprint is required."; return 1; }
+    current="$(_ulpm_revocations_normalized)" || return 1
+    incoming="$(jq -c --arg issuer "$issuer" '
+        {keys: ((.revocations.keys // []) | map({issuer:$issuer, fingerprint:(. | tostring | ascii_downcase)})),
+         packages: ((.revocations.packages // []) | map({issuer:$issuer, id, version, arch:(.arch // "all")}))}
+    ' "$index")" || return 1
     merged="$(jq -c -s '
         .[0] as $old | .[1] as $new |
-        {
-          keys: (($old.keys // []) + ($new.keys // []) | unique),
-          packages: (($old.packages // []) + ($new.packages // [])
-                     | unique_by(.id + "|" + .version + "|" + (.arch // "all")))
-        }
-    ' <(printf '%s\n' "$current") <(jq -c '{keys:(.revocations.keys // []), packages:(.revocations.packages // [])}' "$index"))" || return 1
-    durable_write "$file" "$merged" 600 || return 1
+        {format:2,
+         keys: (($old.keys + $new.keys) | unique_by(.issuer + "|" + .fingerprint)),
+         packages: (($old.packages + $new.packages) | unique_by(.issuer + "|" + .id + "|" + .version + "|" + .arch)),
+         legacy: ($old.legacy // [])}
+    ' <(printf '%s' "$current") <(printf '%s' "$incoming"))" || return 1
+    _ulpm_revocations_write "$merged"
 }
-
 
 _repo_verify_index() {
     local name="$1" index="$2" sig="$3" pub="$4" adopt="${5:-0}"
@@ -756,7 +752,10 @@ cmd_repo() {
 
                 # Merge revocations before publishing the new generation. The
                 # store is monotone, so a failed swap cannot lose revocations.
-                if ! _ulpm_revocations_merge_index "$index_tmp"; then
+                local issuer_fp
+                issuer_fp="$(jq -r '.key_fingerprint_sha256 // empty' "$f" 2>/dev/null || true)"
+                [[ -n "$issuer_fp" ]] || issuer_fp="$(_repo_get_fingerprint "$(_repo_key "$name")")"
+                if [[ -z "$issuer_fp" ]] || ! _ulpm_revocations_merge_index "$index_tmp" "$issuer_fp"; then
                     error "Could not persist revocations from repository '$name'; keeping previous index."
                     rm -rf -- "$gen"
                     failures=$((failures + 1))

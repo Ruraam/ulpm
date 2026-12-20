@@ -128,7 +128,7 @@ Each retained package has a JSON sidecar:
 }
 ```
 
-The configuration is mode `0600`. The public key is mode `0644`. The pinned fingerprint, freshness, sequence and index hash are checked on every update and search. `revoked.json` (mode `0600`) accumulates signed key/package revocations and is monotone.
+The configuration is mode `0600`. The public key is mode `0644`. The pinned fingerprint, freshness, sequence and index hash are checked on every update and search. `revoked.json` (mode `0600`, format 2) accumulates signed key/package revocations scoped to their issuer and is monotone; legacy unscoped entries are retained but not enforced.
 
 ### Repository index
 

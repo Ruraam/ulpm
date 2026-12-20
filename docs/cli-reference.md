@@ -230,6 +230,16 @@ ulpm permissions reset <name|app_id>
 
 Shows the requested and granted permissions, publisher fingerprint, compatibility profile and whether local overrides are active. `grant` records consent for the current requested set, `revoke` removes it (the next run prompts or uses least privilege), and `reset` deletes the override file.
 
+### `revocations`
+
+```bash
+ulpm revocations list
+ulpm revocations clear --issuer <fingerprint>
+ulpm revocations clear --all
+```
+
+Lists signed revocations or locally cancels them. Entries are scoped to the fingerprint of the key that issued them; a repository cannot revoke another publisher's key or package. Legacy unscoped entries are shown but not enforced. Cancelling is local: a later repository update can re-add an entry that is still present in its signed index.
+
 Alias: `perms`.
 
 ### `runtime`

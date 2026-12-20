@@ -151,7 +151,19 @@ Signed indexes may contain:
 }
 ```
 
-Revocations are merged into `~/.config/ulpm/revoked.json` (mode `0600`) and are monotone: a later index that omits an entry does not un-revoke it, and replaying an older index is rejected by the sequence check. Installing or running a revoked key/version is refused. Already installed applications are not silently removed; their updates are blocked with an explicit message.
+Every revocation is scoped to the fingerprint of the key that signed the index (the issuer). A repository can therefore revoke only packages published by that same issuer; an entry naming another publisher's key or package has no effect. Key revocations apply only when the issuer and the revoked key are the same fingerprint.
+
+Revocations are merged into `~/.config/ulpm/revoked.json` (mode `0600`, format 2) and are monotone: a later index that omits an entry does not un-revoke it, and replaying an older index is rejected by the sequence check. Architecture aliases are normalized (`x86_64` = `amd64`) and versions are compared canonically, preserving epoch (`:`) and `~`. Installing or running a revoked key/version is refused. Already installed applications are not silently removed; their updates are blocked with an explicit message.
+
+Inspect or locally cancel revocations:
+
+```bash
+ulpm revocations list
+ulpm revocations clear --issuer <fingerprint>
+ulpm revocations clear --all
+```
+
+Legacy unscoped entries from the old store format are retained for inspection but are **not enforced**, because their issuer is unknown. Re-publish them from an authorized index if they are still needed.
 
 `repo remove` also revokes the trusted key copy it added, unless the same key is still used by another configured repository or exists as a personal key; in those cases it says what remains trusted.
 
