@@ -582,7 +582,17 @@ cmd_transaction() {
         if declare -F read_package_manifest >/dev/null 2>&1; then
             manifest_raw="$(read_package_manifest "$pkg" 2>/dev/null || true)"
         else
-            manifest_raw="$(unsquashfs -cat "$pkg" meta/manifest.json 2>/dev/null || unsquashfs -cat "$pkg" lpk.json 2>/dev/null || true)"
+            local manifest_cap manifest_tmp
+            manifest_cap="$(_ulpm_manifest_cap)"
+            manifest_tmp="$(mktemp "${TMPDIR:-/tmp}/ulpm-manifest.XXXXXX")" || manifest_tmp=""
+            if [[ -n "$manifest_tmp" ]] && ulpm_read_member_capped "$pkg" meta/manifest.json "$manifest_cap" "$manifest_tmp"; then
+                manifest_raw="$(cat -- "$manifest_tmp")"
+            elif [[ -n "$manifest_tmp" ]] && ulpm_read_member_capped "$pkg" lpk.json "$manifest_cap" "$manifest_tmp"; then
+                manifest_raw="$(cat -- "$manifest_tmp")"
+            else
+                manifest_raw=""
+            fi
+            [[ -n "$manifest_tmp" ]] && rm -f -- "$manifest_tmp"
         fi
         if ! manifest_validate_json "$manifest_raw" >/dev/null; then
             rm -rf -- "$work" "$snap"

@@ -1116,6 +1116,57 @@ else
     skip "verified self-update (tar or sha256sum not installed)"
 fi
 
+# Bounded extraction policy
+if command -v tar >/dev/null 2>&1; then
+    EXTRACT_STAGE="$TEST_TMP/extract-stage"
+    mkdir -p "$EXTRACT_STAGE"
+    printf 'payload\n' > "$EXTRACT_STAGE/file"
+    ln -s file "$EXTRACT_STAGE/link"
+    tar -czf "$TEST_TMP/extract-symlink.tar.gz" -C "$EXTRACT_STAGE" .
+    rm -f "$EXTRACT_STAGE/link"
+    ln "$EXTRACT_STAGE/file" "$EXTRACT_STAGE/hard"
+    tar -czf "$TEST_TMP/extract-hardlink.tar.gz" -C "$EXTRACT_STAGE" .
+    rm -f "$EXTRACT_STAGE/hard"
+    printf 'two\n' > "$EXTRACT_STAGE/two"
+    printf 'three\n' > "$EXTRACT_STAGE/three"
+    tar -czf "$TEST_TMP/extract-many.tar.gz" -C "$EXTRACT_STAGE" .
+
+    assert_false "TAR symlink entry is refused" \
+        extract_any_payload "$TEST_TMP/extract-symlink.tar.gz" "$TEST_TMP/extract-out-symlink"
+    assert_false "TAR hardlink entry is refused" \
+        extract_any_payload "$TEST_TMP/extract-hardlink.tar.gz" "$TEST_TMP/extract-out-hardlink"
+    assert_false "TAR member count limit is enforced" \
+        env ULPM_ARCHIVE_MAX_FILES=2 extract_any_payload "$TEST_TMP/extract-many.tar.gz" "$TEST_TMP/extract-out-many"
+    assert_false "TAR byte limit is enforced" \
+        env ULPM_ARCHIVE_MAX_BYTES=5 extract_any_payload "$TEST_TMP/extract-many.tar.gz" "$TEST_TMP/extract-out-bytes"
+    # shellcheck disable=SC2031
+    assert_false "no unbounded tar fallback remains" grep -q 'tar -xf' "$ULPM_LIB_DIR/pack.sh"
+    # shellcheck disable=SC2031
+    assert_false "no unbounded unzip fallback remains" grep -q 'unzip -q -o' "$ULPM_LIB_DIR/pack.sh"
+else
+    for _extract_skip in 1 2 3 4 5 6; do
+        skip "bounded extraction (tar not installed)"
+    done
+fi
+
+if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&1; then
+    MANIFEST_CAP_STAGE="$TEST_TMP/manifest-cap-stage"
+    MANIFEST_CAP_PKG="$TEST_TMP/manifest-cap.lpk"
+    mkdir -p "$MANIFEST_CAP_STAGE/meta" "$MANIFEST_CAP_STAGE/bin"
+    printf '#!/bin/sh\nexit 0\n' > "$MANIFEST_CAP_STAGE/bin/demo"
+    chmod 755 "$MANIFEST_CAP_STAGE/bin/demo"
+    jq -n --arg pad "$(head -c 4096 /dev/zero | tr '\0' 'x')" \
+        '{id:"io.lpk.bigmanifest",name:"bigmanifest",version:"1.0.0",arch:"all",exec:"bin/demo",description:$pad}' \
+        > "$MANIFEST_CAP_STAGE/meta/manifest.json"
+    mksquashfs "$MANIFEST_CAP_STAGE" "$MANIFEST_CAP_PKG" -noappend -quiet >/dev/null 2>&1
+    assert_true "normal manifest fits the default cap" read_package_manifest "$MANIFEST_CAP_PKG"
+    # shellcheck disable=SC2031
+    assert_false "oversized manifest is refused" \
+        env ULPM_MANIFEST_MAX_BYTES=128 bash -c "source '$ULPM_LIB_DIR/utils.sh'; source '$ULPM_LIB_DIR/permissions.sh'; source '$ULPM_LIB_DIR/manifest.sh'; source '$ULPM_LIB_DIR/pack.sh'; read_package_manifest '$MANIFEST_CAP_PKG' >/dev/null"
+else
+    skip "manifest size cap (squashfs-tools not installed)"
+fi
+
 # Cryptography, trailer and publisher fingerprint
 if ! command -v openssl >/dev/null 2>&1; then
     fail "openssl is required for crypto tests"
