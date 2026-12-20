@@ -276,7 +276,6 @@ Changing the publisher or widening the requested permissions invalidates the rec
 | Variable | Effect |
 | :--- | :--- |
 | `GITHUB_TOKEN` | GitHub API token |
-| `ULPM_GITHUB_REPO` | Default `owner/repo` for `ulpm self-update` |
 | `ULPM_SKIP_REPO_REFRESH` | Internal: skip index refresh during a transaction |
 | `ULPM_REF` | Installer: branch or tag to download |
 
