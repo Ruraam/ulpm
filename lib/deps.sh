@@ -436,8 +436,11 @@ _deps_resolve_plan() {
     local i root_id pref installed candidate cand_version force
     for i in "${!roots[@]}"; do
         root_id="${roots[$i]}"
-        pref=''
-        [[ -n "$preferred" && "$i" -eq 0 ]] && pref="$preferred"
+        pref="$preferred"
+        if [[ -z "$pref" ]]; then
+            candidate="$(_deps_select_candidate "$root_id" '' '' "$root" 2>/dev/null || true)"
+            [[ -n "$candidate" ]] && pref="${candidate%%$'\t'*}"
+        fi
         force=0
         if (( upgrade_roots )); then
             installed="$(_deps_installed_version "$root_id" 2>/dev/null || true)"

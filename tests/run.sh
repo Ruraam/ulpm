@@ -396,6 +396,26 @@ case "$_plan_out" in
     *alpha*) pass "--repo failure names the constrained repository" ;;
     *) fail "--repo failure names the constrained repository (got: $_plan_out)" ;;
 esac
+
+write_test_repo t-multi-a '[
+ {"id":"app-multi-a","name":"app-multi-a","version":"1.0.0","arch":"all","file":"app-multi-a.lpk","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+ {"id":"dep-multi-a","name":"dep-multi-a","version":"1.0.0","arch":"all","file":"dep-multi-a.lpk","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+]'
+write_test_repo t-multi-b '[
+ {"id":"app-multi-b","name":"app-multi-b","version":"1.0.0","arch":"all","file":"app-multi-b.lpk","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+]'
+_plan_rc=0
+_deps_resolve_plan --repo t-multi-a app-multi-a app-multi-b >/dev/null 2>&1 || _plan_rc=$?
+assert_eq "--repo applies to every root, not only the first" "1" "$_plan_rc"
+
+write_test_repo t-aff-a '[
+ {"id":"app-affinity","name":"app-affinity","version":"1.0.0","arch":"all","file":"app-affinity.lpk","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dependencies":["dep-affinity"]}
+]'
+write_test_repo t-aff-b '[
+ {"id":"dep-affinity","name":"dep-affinity","version":"1.0.0","arch":"all","file":"dep-affinity.lpk","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+]'
+assert_false "a repository added for an app does not silently supply its dependencies" \
+    _deps_resolve_plan app-affinity >/dev/null 2>&1
 # Permissions: least-privilege defaults and consent
 MIN_PERMS="$(_ulpm_permissions_minimal)"
 for key in network gpu audio gui; do
@@ -589,6 +609,52 @@ assert_eq "initial sequence is recorded" "1" \
 
 printf 'https://evil.example/\n' > "$(_repo_cache testrepo)/base-url"
 assert_eq "unsigned cache base-url is ignored" "$REPO12_REMOTE" "$(_repo_base_url_for testrepo)"
+
+_repo12_tamper_sign() {
+    local filter="$1" saved="$TEST_TMP/repo12-tampered-$RANDOM" seq
+    mkdir -p "$saved"
+    cp -- "$REPO12_REMOTE/index.json" "$REPO12_REMOTE/index.json.sig" "$saved/"
+    seq=$(( $(jq -r '.last_sequence // 0' "$ULPM_CONFIG_HOME/repos/testrepo.json") + 1 ))
+    jq --argjson seq "$seq" "$filter | .sequence = \$seq" "$REPO12_REMOTE/index.json" > "$REPO12_REMOTE/index.json.tmp" \
+        && mv -f -- "$REPO12_REMOTE/index.json.tmp" "$REPO12_REMOTE/index.json"
+    openssl pkeyutl -sign -rawin -inkey "$REPO12_PRIV" -in "$REPO12_REMOTE/index.json" \
+        -out "$REPO12_REMOTE/index.json.sig" 2>/dev/null
+    printf '%s\n' "$saved"
+}
+_repo12_restore_index() {
+    local saved="$1"
+    cp -- "$saved/index.json" "$saved/index.json.sig" "$REPO12_REMOTE/"
+    rm -rf -- "$saved"
+}
+
+SAVED_INDEX="$(_repo12_tamper_sign '.generated = "now"')"
+TXN12_RC=0; cmd_repo update testrepo >/dev/null 2>&1 || TXN12_RC=$?
+assert_eq "relative generated timestamp is refused" "1" "$TXN12_RC"
+_repo12_restore_index "$SAVED_INDEX"
+
+SAVED_INDEX="$(_repo12_tamper_sign '.expires = "+100 years"')"
+TXN12_RC=0; cmd_repo update testrepo >/dev/null 2>&1 || TXN12_RC=$?
+assert_eq "relative expiry timestamp is refused" "1" "$TXN12_RC"
+_repo12_restore_index "$SAVED_INDEX"
+
+cp -- "$ULPM_CONFIG_HOME/repos/testrepo.json" "$TEST_TMP/repo12-cfg-backup"
+jq '.url = "https://repo.example.com/ulpm" | .allow_insecure_http = false' \
+    "$TEST_TMP/repo12-cfg-backup" > "$ULPM_CONFIG_HOME/repos/testrepo.json"
+assert_false "HTTP base_url is refused without per-repository opt-in" \
+    _repo_validate_base_url testrepo 'http://repo.example.com/ulpm'
+assert_true "HTTPS base_url on the repository host is accepted" \
+    _repo_validate_base_url testrepo 'https://repo.example.com/ulpm'
+assert_false "file base_url is refused for a remote repository" \
+    _repo_validate_base_url testrepo 'file:///tmp/evil'
+assert_false "base_url host must match the repository host" \
+    _repo_validate_base_url testrepo 'https://evil.example/'
+cp -- "$TEST_TMP/repo12-cfg-backup" "$ULPM_CONFIG_HOME/repos/testrepo.json"
+
+cp -- "$(_repo_cache testrepo)/index.json" "$TEST_TMP/repo12-cached-index"
+jq '.base_url = "file:///tmp/evil"' "$TEST_TMP/repo12-cached-index" > "$(_repo_cache testrepo)/index.json"
+assert_false "cached base_url is re-verified before use" _repo_base_url_for testrepo
+cp -- "$TEST_TMP/repo12-cached-index" "$(_repo_cache testrepo)/index.json"
+
 
 ULPM_REPO_INDEX_EXPIRES='2000-01-01T00:00:00Z' _repo12_publish "$REPO12_REMOTE"
 TXN12_RC=0; cmd_repo update testrepo >/dev/null 2>&1 || TXN12_RC=$?
