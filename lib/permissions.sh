@@ -168,7 +168,11 @@ _ulpm_permissions_hash() {
 # ------------------------------------------------------------------------------
 
 _ulpm_sensitive_paths() {
-    local home="${HOME:-}" cfg="${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}"
+    local home="${HOME:-}"
+    local cfg="${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}"
+    local data="${ULPM_DATA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/ulpm}"
+    local cache="${ULPM_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/ulpm}"
+    local state="${ULPM_STATE_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/ulpm}"
     printf '%s\n' \
         "$home/.ssh" \
         "$home/.gnupg" \
@@ -178,6 +182,19 @@ _ulpm_sensitive_paths() {
         "$home/.config/gh" \
         "$cfg" \
         "$home/.config/ulpm" \
+        "$data" \
+        "${ULPM_APPS_DIR:-$data/apps}" \
+        "${ULPM_RUNTIMES_DIR:-$data/runtimes}" \
+        "${ULPM_KEYS_DIR:-$cfg/keys}" \
+        "${ULPM_OVERRIDES_DIR:-$cfg/overrides}" \
+        "${ULPM_CONSENTS_DIR:-$cfg/consents}" \
+        "${ULPM_DB:-$data/installed.db}" \
+        "$cache" \
+        "$state" \
+        "$home/.var/app" \
+        "$home/.local/share/keyrings" \
+        "$home/.config/keyrings" \
+        "$home/.gnome2/keyrings" \
         "$home/.mozilla" \
         "$home/.config/google-chrome" \
         "$home/.config/chromium" \
@@ -195,7 +212,7 @@ _ulpm_path_is_sensitive() {
     while IFS= read -r sensitive; do
         [[ -n "$sensitive" ]] || continue
         real_s="$(realpath -m -- "$sensitive" 2>/dev/null || printf '%s' "$sensitive")"
-        if [[ "$real" == "$real_s" || "$real_s" == "$real"/* ]]; then
+        if [[ "$real" == "$real_s" || "$real_s" == "$real"/* || "$real" == "$real_s"/* ]]; then
             return 0
         fi
     done < <(_ulpm_sensitive_paths)
@@ -208,6 +225,11 @@ _ulpm_resolve_bind_source() {
     local src="${1:-}" real
     [[ -n "$src" && -e "$src" ]] || return 1
     real="$(realpath -e -- "$src" 2>/dev/null)" || return 1
+    case "$real" in
+        /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*)
+            return 2
+            ;;
+    esac
     if _ulpm_path_is_sensitive "$real"; then
         return 2
     fi
@@ -215,30 +237,129 @@ _ulpm_resolve_bind_source() {
 }
 
 # ------------------------------------------------------------------------------
-# Revocation store (monotone; signed index revocations are merged by repo)
+# Revocation store (format 2: every entry is scoped to its issuer)
 # ------------------------------------------------------------------------------
 
 _repo_revocations_file() {
     printf '%s/revoked.json\n' "${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}"
 }
 
-_ulpm_key_is_revoked() {
-    local fp="${1:-}" file
-    [[ -n "$fp" ]] || return 1
+# Normalize old (unscoped) and new stores. Legacy entries are retained for
+# inspection but never enforced: their issuer is unknown.
+_ulpm_revocations_normalized() {
+    local file raw
     file="$(_repo_revocations_file)"
-    [[ -f "$file" && ! -L "$file" ]] || return 1
-    jq -e --arg fp "$fp" '(.keys // []) | index($fp) != null' "$file" >/dev/null 2>&1
+    raw='{"format":2,"keys":[],"packages":[],"legacy":[]}'
+    if [[ -e "$file" ]]; then
+        [[ -f "$file" && ! -L "$file" ]] || { error "Refusing unsafe revocation store: $file"; return 1; }
+        raw="$(cat -- "$file")" || return 1
+    fi
+    jq -c '
+        if type != "object" then error("invalid revocation store")
+        elif (.format // 1) >= 2 then
+            {format:2,
+             keys: ((.keys // []) | map(select(type == "object"))),
+             packages: ((.packages // []) | map(select(type == "object"))),
+             legacy: (.legacy // [])}
+        else
+            {format:2, keys:[], packages:[],
+             legacy: (((.keys // []) | map({kind:"key", fingerprint:(. | tostring)}))
+                   + ((.packages // []) | map({kind:"package"} + .)))}
+        end
+    ' <<< "$raw"
+}
+
+_ulpm_revocations_write() {
+    local content="$1"
+    durable_write "$(_repo_revocations_file)" "$content" 600
+}
+
+_ulpm_revocations_merge_index() {
+    local index="$1" issuer="${2:-}" current incoming merged
+    [[ -n "$issuer" ]] || { error "Revocation issuer fingerprint is required."; return 1; }
+    current="$(_ulpm_revocations_normalized)" || return 1
+    incoming="$(jq -c --arg issuer "$issuer" '
+        {keys: ((.revocations.keys // []) | map({issuer:$issuer, fingerprint:(. | tostring | ascii_downcase)})),
+         packages: ((.revocations.packages // []) | map({issuer:$issuer, id, version, arch:(.arch // "all")}))}
+    ' "$index")" || return 1
+    merged="$(jq -c -s '
+        .[0] as $old | .[1] as $new |
+        {format:2,
+         keys: (($old.keys + $new.keys) | unique_by(.issuer + "|" + .fingerprint)),
+         packages: (($old.packages + $new.packages) | unique_by(.issuer + "|" + .id + "|" + .version + "|" + .arch)),
+         legacy: ($old.legacy // [])}
+    ' <(printf '%s' "$current") <(printf '%s' "$incoming"))" || return 1
+    _ulpm_revocations_write "$merged"
+}
+
+_ulpm_key_is_revoked() {
+    local fp="${1:-}" normalized
+    [[ -n "$fp" ]] || return 1
+    normalized="$(_ulpm_revocations_normalized)" || return 1
+    jq -e --arg fp "$fp" '
+        (.keys // []) | any(.[]; .issuer == $fp and .fingerprint == $fp)
+    ' <<< "$normalized" >/dev/null 2>&1
 }
 
 _ulpm_package_is_revoked() {
-    local id="${1:-}" version="${2:-}" arch="${3:-all}" file
-    [[ -n "$id" && -n "$version" ]] || return 1
-    file="$(_repo_revocations_file)"
-    [[ -f "$file" && ! -L "$file" ]] || return 1
-    jq -e --arg id "$id" --arg v "$version" --arg a "$arch" '
-        (.packages // []) | any(.[]; .id == $id and .version == $v
-            and ((.arch // "all") == $a or (.arch // "all") == "all"))
-    ' "$file" >/dev/null 2>&1
+    local id="${1:-}" version="${2:-}" arch="${3:-all}" signer="${4:-}" normalized pkg_arch pkg_ver r_arch r_ver
+    [[ -n "$id" && -n "$version" && -n "$signer" ]] || return 1
+    pkg_arch="$(normalize_arch_name "${arch:-all}")"
+    pkg_ver="$(_ulpm_canonical_version "$version")"
+    normalized="$(_ulpm_revocations_normalized)" || return 1
+    while IFS=$'\t' read -r r_arch r_ver; do
+        [[ "$(_ulpm_canonical_version "$r_ver")" == "$pkg_ver" ]] || continue
+        r_arch="$(normalize_arch_name "${r_arch:-all}")"
+        [[ "$r_arch" == "$pkg_arch" || "$r_arch" == "all" ]] || continue
+        return 0
+    done < <(jq -r --arg id "$id" --arg signer "$signer" '
+        .packages[]? | select(.issuer == $signer and .id == $id)
+        | [(.arch // "all"), (.version // "")] | @tsv
+    ' <<< "$normalized")
+    return 1
+}
+
+cmd_revocations() {
+    local action="${1:-list}" issuer="" all=0
+    shift || true
+    case "$action" in
+        list)
+            _ulpm_revocations_normalized | jq .
+            ;;
+        clear)
+            while (( $# )); do
+                case "$1" in
+                    --issuer)
+                        [[ -n "${2:-}" ]] || { error '--issuer requires a fingerprint'; return 2; }
+                        issuer="$2"; shift 2
+                        ;;
+                    --all) all=1; shift ;;
+                    *) error "Unknown revocations clear option: $1"; return 2 ;;
+                esac
+            done
+            if (( all == 0 )) && [[ -z "$issuer" ]]; then
+                error 'Usage: ulpm revocations clear --issuer <fingerprint>|--all'
+                return 2
+            fi
+            local current updated
+            current="$(_ulpm_revocations_normalized)" || return 1
+            if (( all )); then
+                updated='{"format":2,"keys":[],"packages":[],"legacy":[]}'
+            else
+                updated="$(jq -c --arg issuer "$issuer" '
+                    .keys |= map(select(.issuer != $issuer))
+                    | .packages |= map(select(.issuer != $issuer))
+                    | .format = 2
+                ' <<< "$current")" || return 1
+            fi
+            _ulpm_revocations_write "$updated" || return 1
+            info "Local revocation entries cleared."
+            ;;
+        *)
+            error 'Usage: ulpm revocations <list|clear [--issuer <fp>|--all]>'
+            return 2
+            ;;
+    esac
 }
 
 # ------------------------------------------------------------------------------
@@ -328,10 +449,18 @@ _ulpm_permissions_describe() {
 # terminal gets a prompt; everything else declines (least privilege).
 _ulpm_consent_ask() {
     local app_id="${1:-}" requested="${2:-}" profile="${3:-}" tty=/dev/tty answer
+    local dl_mode dl_target=""
     [[ -t 0 && -r "$tty" ]] || return 1
+    dl_mode="$(jq -r '.filesystem.downloads // "none"' <<< "$requested" 2>/dev/null || printf 'none')"
+    if [[ "$dl_mode" != "none" ]] && declare -F resolve_host_downloads_dir >/dev/null 2>&1; then
+        dl_target="$(resolve_host_downloads_dir 2>/dev/null || true)"
+    fi
     {
         printf '\n[ulpm] Permissions requested by %s:\n' "$app_id"
         _ulpm_permissions_describe "$requested"
+        if [[ "$dl_mode" != "none" ]]; then
+            printf '  downloads (%s) resolved target: %s\n' "$dl_mode" "${dl_target:-<unavailable or refused>}"
+        fi
         [[ -n "$profile" ]] && printf '  explicit compatibility profile: %s\n' "$profile"
         printf 'Grant these permissions? [y/N] '
     } > "$tty"

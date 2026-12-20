@@ -520,17 +520,12 @@ cmd_transaction() {
         repo="$(jq -r '.repo' <<< "$entry")"
         name="$(jq -r '.name // .id' <<< "$entry")"
         version="$(jq -r '.version' <<< "$entry")"
+        version="$(_ulpm_canonical_version "$version")"
         file="$(jq -r '.file' <<< "$entry")"
         hash="$(jq -r '.sha256' <<< "$entry")"
         constraint="$(jq -r '.constraint // "*"' <<< "$entry")"
         local entry_arch installed_v cmp_down=0
         entry_arch="$(jq -r '.arch // "all"' <<< "$entry")"
-        if _ulpm_package_is_revoked "$id" "$version" "$entry_arch"; then
-            rm -rf -- "$work" "$snap"
-            release_lock
-            error "Refusing '$id' $version ($entry_arch): this version is revoked."
-            return 1
-        fi
         installed_v="$(_deps_installed_version "$id" 2>/dev/null || true)"
         if [[ -n "$installed_v" && "$installed_v" != "$version" ]]; then
             semver_compare "$installed_v" "$version" || cmp_down=$?
@@ -614,7 +609,7 @@ cmd_transaction() {
             return 1
         fi
         manifest_id="$(jq -r '.id // empty' <<< "$manifest_raw" 2>/dev/null || true)"
-        manifest_version="$(jq -r '.version // empty' <<< "$manifest_raw" 2>/dev/null || true)"
+        manifest_version="$(_ulpm_canonical_version "$(jq -r '.version // empty' <<< "$manifest_raw" 2>/dev/null || true)")"
 
         [[ "$manifest_id" == "$id" && "$manifest_version" == "$version" ]] || {
             rm -rf -- "$work"
@@ -634,6 +629,20 @@ cmd_transaction() {
             rm -rf -- "$work"
             release_lock
             error "Signed package '$id' version $manifest_version does not satisfy the resolved constraint [$constraint]."
+            return 1
+        fi
+        local manifest_signer
+        manifest_signer="$(package_publisher_fingerprint "$pkg" 2>/dev/null || true)"
+        if _ulpm_key_is_revoked "$manifest_signer"; then
+            rm -rf -- "$work" "$snap"
+            release_lock
+            error "Refusing '$id': its publisher key is revoked (${manifest_signer:-unsigned})."
+            return 1
+        fi
+        if _ulpm_package_is_revoked "$id" "$manifest_version" "$manifest_arch" "$manifest_signer"; then
+            rm -rf -- "$work" "$snap"
+            release_lock
+            error "Refusing '$id' $manifest_version ($manifest_arch): this version is revoked."
             return 1
         fi
         TXN_IDS+=("$id")

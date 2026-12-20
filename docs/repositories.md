@@ -151,7 +151,19 @@ Signed indexes may contain:
 }
 ```
 
-Revocations are merged into `~/.config/ulpm/revoked.json` (mode `0600`) and are monotone: a later index that omits an entry does not un-revoke it, and replaying an older index is rejected by the sequence check. Installing or running a revoked key/version is refused. Already installed applications are not silently removed; their updates are blocked with an explicit message.
+Every revocation is scoped to the fingerprint of the key that signed the index (the issuer). A repository can therefore revoke only packages published by that same issuer; an entry naming another publisher's key or package has no effect. Key revocations apply only when the issuer and the revoked key are the same fingerprint.
+
+Revocations are merged into `~/.config/ulpm/revoked.json` (mode `0600`, format 2) and are monotone: a later index that omits an entry does not un-revoke it, and replaying an older index is rejected by the sequence check. Architecture aliases are normalized (`x86_64` = `amd64`) and versions are compared canonically, preserving epoch (`:`) and `~`. Installing or running a revoked key/version is refused. Already installed applications are not silently removed; their updates are blocked with an explicit message.
+
+Inspect or locally cancel revocations:
+
+```bash
+ulpm revocations list
+ulpm revocations clear --issuer <fingerprint>
+ulpm revocations clear --all
+```
+
+Legacy unscoped entries from the old store format are retained for inspection but are **not enforced**, because their issuer is unknown. Re-publish them from an authorized index if they are still needed.
 
 `repo remove` also revokes the trusted key copy it added, unless the same key is still used by another configured repository or exists as a personal key; in those cases it says what remains trusted.
 
@@ -170,7 +182,7 @@ ulpm repo install <app-id> [repository]
 
 - `update` fetches and verifies indexes for enabled repositories. A failed repository keeps its previous cached index. `--adopt-legacy-index` is the explicit one-time migration for indexes without a sequence.
 - `verify` re-checks cached indexes against pinned keys, freshness and sequence.
-- `enable`/`disable` toggle participation in updates, searches, installs and upgrades.
+- `enable`/`disable` toggle participation in updates, searches, installs and upgrades. A disabled repository is skipped entirely (its cached index is kept but not used).
 - `remove` deletes the configuration, pinned key and cached index, and revokes the trusted key copy it added (reporting anything that remains trusted).
 - `search` refreshes indexes and searches cached metadata.
 - `install` delegates to the transaction engine.
@@ -296,7 +308,7 @@ ulrm publish
 | Command | Description |
 | :--- | :--- |
 | `init` | Create the repository and generate the release key if missing |
-| `add <files>` | Copy packages and sign unsigned ones with the release key |
+| `add <files>` | Copy packages and sign unsigned ones with the release key (uses the structured `ulpm verify` verdict) |
 | `rebuild`, `index` | Rebuild and sign `index.json`, refresh the public key |
 | `publish` | Publish using `PUBLISH_METHOD` |
 | `help` | Show usage |

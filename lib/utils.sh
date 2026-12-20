@@ -224,7 +224,10 @@ _ulpm_valid_bind_dest() {
     local dest="$1"
     [[ "$dest" == /* && "$dest" != / ]] || return 1
     case "$dest" in
-        /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*)
+        /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|\
+        /etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|\
+        /lib|/lib/*|/lib32|/lib32/*|/lib64|/lib64/*|\
+        /boot|/boot/*|/var|/var/*|/root|/root/*|/opt|/opt/*)
             return 1
             ;;
     esac
@@ -343,6 +346,13 @@ find_host_loader() {
 # ------------------------------------------------------------------------------
 # Semantic Version Comparison Engine (Deterministic, Pure Bash Fallback)
 # ------------------------------------------------------------------------------
+
+_ulpm_canonical_version() {
+    local v="${1:-}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s\n' "$v"
+}
 
 semver_compare() {
     local v1="${1:-0}" v2="${2:-0}"

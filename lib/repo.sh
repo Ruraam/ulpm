@@ -202,26 +202,22 @@ _repo_check_sequence() {
 }
 
 _ulpm_revocations_merge_index() {
-    local index="$1" file current merged tmp dir
-    file="$(_repo_revocations_file)"
-    dir="$(dirname -- "$file")"
-    mkdir -p -- "$dir" || return 1
-    current='{"keys":[],"packages":[]}'
-    if [[ -e "$file" ]]; then
-        [[ -f "$file" && ! -L "$file" ]] || { error "Refusing unsafe revocation store: $file"; return 1; }
-        current="$(jq -c '.' "$file" 2>/dev/null)" || { error "Corrupted revocation store: $file"; return 1; }
-    fi
+    local index="$1" issuer="${2:-}" current incoming merged
+    [[ -n "$issuer" ]] || { error "Revocation issuer fingerprint is required."; return 1; }
+    current="$(_ulpm_revocations_normalized)" || return 1
+    incoming="$(jq -c --arg issuer "$issuer" '
+        {keys: ((.revocations.keys // []) | map({issuer:$issuer, fingerprint:(. | tostring | ascii_downcase)})),
+         packages: ((.revocations.packages // []) | map({issuer:$issuer, id, version, arch:(.arch // "all")}))}
+    ' "$index")" || return 1
     merged="$(jq -c -s '
         .[0] as $old | .[1] as $new |
-        {
-          keys: (($old.keys // []) + ($new.keys // []) | unique),
-          packages: (($old.packages // []) + ($new.packages // [])
-                     | unique_by(.id + "|" + .version + "|" + (.arch // "all")))
-        }
-    ' <(printf '%s\n' "$current") <(jq -c '{keys:(.revocations.keys // []), packages:(.revocations.packages // [])}' "$index"))" || return 1
-    durable_write "$file" "$merged" 600 || return 1
+        {format:2,
+         keys: (($old.keys + $new.keys) | unique_by(.issuer + "|" + .fingerprint)),
+         packages: (($old.packages + $new.packages) | unique_by(.issuer + "|" + .id + "|" + .version + "|" + .arch)),
+         legacy: ($old.legacy // [])}
+    ' <(printf '%s' "$current") <(printf '%s' "$incoming"))" || return 1
+    _ulpm_revocations_write "$merged"
 }
-
 
 _repo_verify_index() {
     local name="$1" index="$2" sig="$3" pub="$4" adopt="${5:-0}"
@@ -546,7 +542,7 @@ cmd_repo() {
             for f in "${configs[@]}"; do
                 name="$(basename -- "$f" .json)"
                 url="$(jq -r '.url // "?"' "$f" 2>/dev/null || printf '?')"
-                enabled="$(jq -r '.enabled // true' "$f" 2>/dev/null || printf false)"
+                enabled="$(jq -r 'if has("enabled") then .enabled else true end' "$f" 2>/dev/null || printf false)"
                 printf '%-18s %-8s %s\n' "$name" "$([[ "$enabled" == true ]] && printf enabled || printf disabled)" "$url"
             done
             ;;
@@ -704,7 +700,7 @@ cmd_repo() {
             local failures=0 updated=0
             for f in "${configs[@]}"; do
                 name="$(basename -- "$f" .json)"
-                [[ "$(jq -r '.enabled // true' "$f" 2>/dev/null)" == true ]] || continue
+                [[ "$(jq -r 'if has("enabled") then .enabled else true end' "$f" 2>/dev/null)" == true ]] || continue
                 url="$(jq -r '.url // empty' "$f" 2>/dev/null)"
                 cache="$(_repo_cache "$name")"
                 local cache_parent
@@ -756,7 +752,10 @@ cmd_repo() {
 
                 # Merge revocations before publishing the new generation. The
                 # store is monotone, so a failed swap cannot lose revocations.
-                if ! _ulpm_revocations_merge_index "$index_tmp"; then
+                local issuer_fp
+                issuer_fp="$(jq -r '.key_fingerprint_sha256 // empty' "$f" 2>/dev/null || true)"
+                [[ -n "$issuer_fp" ]] || issuer_fp="$(_repo_get_fingerprint "$(_repo_key "$name")")"
+                if [[ -z "$issuer_fp" ]] || ! _ulpm_revocations_merge_index "$index_tmp" "$issuer_fp"; then
                     error "Could not persist revocations from repository '$name'; keeping previous index."
                     rm -rf -- "$gen"
                     failures=$((failures + 1))
@@ -925,7 +924,7 @@ cmd_upgrade() {
             repo="$(basename "$(dirname "$f")")"
             cfg="$(_repo_config "$repo")"
             key="$(_repo_key "$repo")"
-            [[ -f "$cfg" && -f "$key" && "$(jq -r '.enabled // true' "$cfg" 2>/dev/null)" == true ]] || continue
+            [[ -f "$cfg" && -f "$key" && "$(jq -r 'if has("enabled") then .enabled else true end' "$cfg" 2>/dev/null)" == true ]] || continue
             _repo_verify_index "$repo" "$f" "$(_repo_cache "$repo")/index.json.sig" "$key" >/dev/null 2>&1 || continue
 
             local rows

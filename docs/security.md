@@ -93,7 +93,7 @@ An `app_id` belongs to the publisher that installed it first. `installed.db` sto
 
 - **Generated keys are auto-trusted.** `ulpm keygen` and the default keypair add their public key to the local trust store. This is a local convenience: whoever owns the private key can sign, so it is not a statement about a remote publisher.
 - **Personal keys count as trusted.** Verification accepts public keys from `trusted_keys/` and from the local `keys/` directory. The latter is the user's own key material, not a third-party trust decision.
-- **No expiry or revocation protocol.** There is no CRL, key expiry or online revocation. To stop trusting a key, remove its `.pub` file from `trusted_keys/` (and `keys/` if applicable). Already installed applications remain pinned to their recorded fingerprint; removing the key does not uninstall them. Rotation is the explicit `ULPM_ALLOW_KEY_ROTATION=1` path above.
+- **Signed revocation, no expiry.** Repository indexes can revoke a publisher key or an exact package version; entries are scoped to the index signer and merged monotonically into a local store. There is still no CRL, online revocation service or key expiry. Manual removal of a `.pub` file from `trusted_keys/` (and `keys/` if applicable) also remains possible. Already installed applications stay pinned to their recorded fingerprint and are not uninstalled; updates signed by a revoked key or to a revoked version are blocked with an explicit message. Rotation is the explicit `ULPM_ALLOW_KEY_ROTATION=1` path above.
 - **Signature domains are separated by verification path, not by a cryptographic tag.** Package signatures are a fixed 104-byte trailer over the payload digest; repository indexes use a detached signature file over `index.json`. The two verifiers are distinct and neither accepts the other's artifact. There is no shared "sign anything" command. A future format could add an explicit domain prefix, but that would require a new signature version.
 - Repository keys are pinned by fingerprint when a repository is added; trusting a key for packages does not automatically trust it for a repository.
 
@@ -204,7 +204,7 @@ Only display, locale, theme, audio, GPU and desktop-session variables are forwar
 - `home`: `isolated` (default), `read`, `read-write`
 - `downloads`: `none` (default), `read`, `read-write`
 - `removable`: `none` (default), `read`, `read-write`
-- `custom[].path`: absolute host path, validated and resolved against a sensitive-path denylist
+- `custom[].path`: absolute host path, resolved and checked against a sensitive-path denylist (equality, ancestors and descendants, ULPM state, `~/.var/app`, keyrings); sources under `/proc`, `/sys`, `/dev` or `/run` are refused
 - `custom[].mode`: `read`/`ro` or `read-write`/`rw`; anything else is rejected
 
 `--bind <host>:<dest>` adds an ad-hoc bind. Destinations are validated, and the resolved source is subject to the same denylist. Unknown modes never become read-write.
