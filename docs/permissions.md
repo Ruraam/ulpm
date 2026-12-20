@@ -81,7 +81,7 @@ Applications installed before consent support keep working: their next interacti
       "removable": "none",
       "custom": [
         {"path": "/data/projects", "mode": "read-write"},
-        {"path": "/etc/localtime", "mode": "ro"}
+        {"path": "/srv/shared-data", "mode": "ro"}
       ]
     },
     "devices": {
@@ -129,7 +129,7 @@ Even in isolated mode, these subdirectories are persistent:
 
 ### Downloads
 
-ULPM detects the host Downloads directory through `xdg-user-dir DOWNLOAD`, `~/.config/user-dirs.dirs`, then common localized names. It never falls back to the whole home directory: if no valid Downloads directory exists, no Downloads path is exposed. A symlinked Downloads target is resolved and checked against the sensitive-path denylist.
+ULPM detects the host Downloads directory through `xdg-user-dir DOWNLOAD`, `~/.config/user-dirs.dirs`, then common localized names. It never falls back to the whole home directory: if no valid Downloads directory exists, no Downloads path is exposed. A symlinked Downloads target is resolved, checked against the sensitive-path denylist, and the resolved path is shown in the consent prompt.
 
 | Value | Behavior |
 | :--- | :--- |
@@ -152,9 +152,10 @@ Each entry has:
 - Any other mode is rejected; it never becomes read-write.
 - The host path must exist.
 - The destination is the same absolute path inside the sandbox.
-- `/`, `/proc`, `/sys`, `/dev` and `/run` targets are rejected.
+- Destinations under system prefixes are rejected: `/proc`, `/sys`, `/dev`, `/run`, `/etc`, `/usr`, `/bin`, `/sbin`, `/lib*`, `/boot`, `/var`, `/root` and `/opt`.
 - Paths containing `..` segments are rejected.
-- The resolved source is checked against a denylist: `~/.ssh`, `~/.gnupg`, ULPM keys/configuration, package-manager credentials and browser profiles are refused, including through an innocently named symlink. A source that contains one of these paths (for example the whole home) is refused too.
+- The resolved source is refused if it is, contains or is inside a sensitive path. The denylist includes `~/.ssh`, `~/.gnupg`, keyrings, ULPM state (data, config, cache, state, apps, runtimes, keys, overrides, consent, database), `~/.var/app`, package-manager credentials and browser profiles. Descendants and ancestors are refused too, including through an innocently named symlink.
+- Any source that resolves under `/proc`, `/sys`, `/dev` or `/run` is refused, including aliases such as `/var/run`.
 
 ### Devices
 

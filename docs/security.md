@@ -203,7 +203,7 @@ Only display, locale, theme, audio, GPU and desktop-session variables are forwar
 - `home`: `isolated` (default), `read`, `read-write`
 - `downloads`: `none` (default), `read`, `read-write`
 - `removable`: `none` (default), `read`, `read-write`
-- `custom[].path`: absolute host path, validated and resolved against a sensitive-path denylist
+- `custom[].path`: absolute host path, resolved and checked against a sensitive-path denylist (equality, ancestors and descendants, ULPM state, `~/.var/app`, keyrings); sources under `/proc`, `/sys`, `/dev` or `/run` are refused
 - `custom[].mode`: `read`/`ro` or `read-write`/`rw`; anything else is rejected
 
 `--bind <host>:<dest>` adds an ad-hoc bind. Destinations are validated, and the resolved source is subject to the same denylist. Unknown modes never become read-write.
