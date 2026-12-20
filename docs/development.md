@@ -69,10 +69,14 @@ The suite creates a private temporary `HOME` and XDG tree, sources the modules a
 It prints TAP-like output and a summary:
 
 ```text
-34 tests, 0 failure(s)
+225 tests (225 passed), 0 failure(s), 0 skipped
 ```
 
 Exit code is non-zero when any test fails. Network is not required.
+
+A skipped test prints a distinct `skip N - reason` line and increments only the skipped counter, never the passed counter. `ULPM_REQUIRE_ALL_TESTS=1` (set in CI) turns a skip into a failure, so missing tools cannot silently reduce coverage. For example, without squashfs-tools the end-to-end block is reported as skipped locally and fails in CI.
+
+`make check` runs the syntax check, whitespace guard and ShellCheck; `make ci` additionally runs the test suite.
 
 ### Adding a test
 
@@ -155,8 +159,8 @@ Any new test must respect these paths. See [Configuration](configuration.md).
 
 | Job | Steps |
 | :--- | :--- |
-| lint | `bash -n` on all shell files, then ShellCheck |
-| tests | Install `openssl jq squashfs-tools`, run `bash tests/run.sh` |
+| lint | `bash -n` on all shell files, ShellCheck, then `make check` |
+| tests | Install `openssl jq squashfs-tools`, run `bash tests/run.sh` with `ULPM_REQUIRE_ALL_TESTS=1` |
 
 Add tools to the CI install step if a new feature requires them.
 
