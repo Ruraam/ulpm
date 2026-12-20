@@ -169,13 +169,13 @@ System-wide installations still use each user's XDG directories for data, keys a
 From GitHub releases:
 
 ```bash
-ulpm self-update Ruraam/ulpm
+ulpm self-update --sha256 <64-hex-digest>
 ```
 
-You can define a default repository with `ULPM_GITHUB_REPO=owner/repo`.
+The official repository is pinned by default. The SHA-256 digest must be obtained out of band and is mandatory; the update is refused without it. A non-official repository requires `--confirm-repo owner/repo` explicitly.
 
 > [!WARNING]
-> `ulpm self-update` validates archive paths and blocks device nodes, but it does **not** verify a publisher signature for the engine update. Only update from a repository you trust.
+> `ulpm self-update` verifies a pinned checksum and rejects unsafe archives, but no publisher signature for the engine update is shipped yet. Only update when you trust the digest source.
 
 For installer-managed installations, re-run the installer or use your package manager. The `--ref` option can pin a tag:
 

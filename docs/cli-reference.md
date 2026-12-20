@@ -413,10 +413,10 @@ Registers the `application/x-lpk` MIME type and a desktop handler that runs pack
 ### `self-update`
 
 ```bash
-ulpm self-update [owner/repo]
+ulpm self-update [owner/repo] --sha256 <64-hex-digest> [--confirm-repo <owner/repo>]
 ```
 
-Downloads the latest GitHub release tarball, checks archive paths and entry types, backs up the current engine, and replaces `bin/ulpm` and the library directory. It does not verify a package signature for the update; see [Security](security.md).
+The official repository (`Ruraam/ulpm`) is the default. A different repository is refused unless `--confirm-repo` names it exactly. The downloaded archive must match the pinned SHA-256 supplied on the command line before anything is extracted; there is no release signature to verify yet, so obtain the digest out of band. The version must be strictly newer, archives containing symlinks, hardlinks, devices or FIFOs are refused, and rollback targets are guarded. See [Security](security.md).
 
 ### `completion`
 

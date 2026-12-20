@@ -339,13 +339,19 @@ The token is stored in `~/.config/ulpm/ulpm.conf` with mode `0600`; `GITHUB_TOKE
 
 ### `ulpm self-update` fails
 
-Set the upstream repository:
+The update requires a pinned digest:
 
 ```bash
-ULPM_GITHUB_REPO=owner/repo ulpm self-update
+ulpm self-update --sha256 <64-hex-digest>
 ```
 
-Self-update refuses to run when `ULPM_LIB_DIR` is not configured or missing. Reinstall with `install.sh` if the installation is damaged.
+To use a non-official repository, confirm it explicitly:
+
+```bash
+ulpm self-update owner/repo --confirm-repo owner/repo --sha256 <64-hex-digest>
+```
+
+Self-update refuses to run when `ULPM_LIB_DIR` is not configured or missing, when the version would not increase, or when the archive contains links or unsafe entries. Reinstall with `install.sh` if the installation is damaged.
 
 ## Getting more detail
 

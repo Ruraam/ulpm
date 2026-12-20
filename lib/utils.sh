@@ -917,23 +917,70 @@ cmd_doctor() {
     printf '%s\n' '--------------------------------------------------------------------------------'
 }
 
-cmd_self_update() {
-    local repo_target="${1:-${ULPM_GITHUB_REPO:-}}"
-    [[ -n "$repo_target" ]] || {
-        error 'No update repository configured. Usage: ulpm self-update <owner/repo>'
+_self_update_safe_target() {
+    local target="${1:-}" label="${2:-path}" real
+    [[ -n "$target" && "$target" == /* && "$target" != "/" && "$target" != "$HOME" ]] || {
+        error "Refusing unsafe ${label} path: ${target:-<empty>}"
         return 1
     }
+    [[ "$target" != *'/../'* && "$target" != */.. ]] || {
+        error "Refusing ${label} path containing '..': $target"
+        return 1
+    }
+    real="$(readlink -m -- "$target" 2>/dev/null || true)"
+    [[ -n "$real" ]] || return 1
+    case "$real" in
+        "$HOME/.local"/*|/usr/local/*|/usr/*|"${ULPM_ROOT_DIR:-/nonexistent}"/*)
+            return 0
+            ;;
+    esac
+    error "Refusing ${label} outside known ULPM install roots: $target"
+    return 1
+}
+
+cmd_self_update() {
+    local official_repo="Ruraam/ulpm"
+    local repo_target="$official_repo" confirm_repo="" expected_sha=""
+    while (( $# )); do
+        case "$1" in
+            --sha256)
+                [[ -n "${2:-}" ]] || { error '--sha256 requires a value'; return 2; }
+                expected_sha="$2"; shift 2
+                ;;
+            --confirm-repo)
+                [[ -n "${2:-}" ]] || { error '--confirm-repo requires a value'; return 2; }
+                confirm_repo="$2"; shift 2
+                ;;
+            --*)
+                error "Unknown self-update option: $1"
+                return 2
+                ;;
+            *)
+                repo_target="$1"; shift
+                ;;
+        esac
+    done
     [[ "$repo_target" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || {
         error 'Invalid repository name. Expected owner/repo.'
         return 1
     }
+    if [[ "$repo_target" != "$official_repo" ]]; then
+        if [[ "$confirm_repo" != "$repo_target" ]]; then
+            error "Refusing non-official update repository '$repo_target' (official: '$official_repo')."
+            error "If you really mean it, re-run with: --confirm-repo '$repo_target'"
+            return 1
+        fi
+        warn "Using non-official update repository '$repo_target' by explicit confirmation."
+    fi
+
     [[ -n "${ULPM_LIB_DIR:-}" && -d "$ULPM_LIB_DIR" ]] || {
         error 'ULPM_LIB_DIR is not configured or missing; refusing to update.'
         return 1
     }
+    _self_update_safe_target "$ULPM_LIB_DIR" 'library directory' || return 1
 
     info "Checking for ULPM core engine updates from '$repo_target'..."
-    local rel_data latest_tag tarball_url
+    local rel_data latest_tag latest_ver tarball_url cmp_ver=0
     rel_data="$(fetch_github_api "repos/${repo_target}/releases/latest" 5)" || {
         error 'Failed to contact update server.'
         return 1
@@ -944,14 +991,28 @@ cmd_self_update() {
         error 'No release archive found on remote repository.'
         return 1
     }
+    latest_ver="${latest_tag#v}"
+    semver_compare "$latest_ver" "${ULPM_VERSION:-0}" || cmp_ver=$?
+    if (( cmp_ver == 0 )); then
+        info "ULPM is already at the latest release ($latest_tag)."
+        return 0
+    fi
+    if (( cmp_ver != 1 )); then
+        error "Refusing update to '$latest_tag': the version is not strictly newer than ${ULPM_VERSION:-unknown}."
+        return 1
+    fi
     [[ "$tarball_url" == https://api.github.com/repos/*/tarball/* || "$tarball_url" == https://codeload.github.com/*/tar.gz/* ]] || {
         error 'Unexpected release archive URL; refusing to download it.'
         return 1
     }
-    if [[ "$latest_tag" == "v${ULPM_VERSION:-}" || "$latest_tag" == "${ULPM_VERSION:-}" ]]; then
-        info "ULPM is already at the latest release ($latest_tag)."
-        return 0
-    fi
+
+    [[ "$expected_sha" =~ ^[0-9a-fA-F]{64}$ ]] || {
+        error 'A pinned SHA-256 is required before extracting an update.'
+        error 'Re-run with: ulpm self-update [owner/repo] --sha256 <64 hex characters>'
+        return 1
+    }
+    expected_sha="${expected_sha,,}"
+
     printf '%b➜%b Engine update available: %bv%s%b ➔ %b%s%b\n' \
         "$C_GREEN" "$C_RESET" "$C_RED" "${ULPM_VERSION:-unknown}" "$C_RESET" "$C_GREEN" "$latest_tag" "$C_RESET"
 
@@ -976,6 +1037,16 @@ cmd_self_update() {
         rm -rf -- "$tmp_dir"
         return 1
     fi
+
+    local actual_sha
+    actual_sha="$(sha256sum "$tmp_dir/update.tar.gz" | awk '{print $1}')"
+    if [[ "$actual_sha" != "$expected_sha" ]]; then
+        error "Update archive SHA-256 mismatch (expected $expected_sha, got $actual_sha); refusing to extract."
+        rm -rf -- "$tmp_dir"
+        return 1
+    fi
+    info 'Update archive checksum matches the pinned digest.'
+
     tar -tzf "$tmp_dir/update.tar.gz" > "$tmp_dir/archive.list" || {
         error 'Corrupted archive payload.'
         rm -rf -- "$tmp_dir"
@@ -991,8 +1062,8 @@ cmd_self_update() {
         rm -rf -- "$tmp_dir"
         return 1
     fi
-    if awk 'substr($0,1,1) ~ /^[bcps]/ { bad=1 } END {exit bad ? 0 : 1}' "$tmp_dir/archive.verbose"; then
-        error 'Archive contains dangerous special device nodes or FIFOs; update cancelled.'
+    if awk 'substr($0,1,1) ~ /^[bchlps]/ { bad=1 } END {exit bad ? 0 : 1}' "$tmp_dir/archive.verbose"; then
+        error 'Archive contains symlinks, hardlinks, device nodes or FIFOs; update cancelled.'
         rm -rf -- "$tmp_dir"
         return 1
     fi
@@ -1001,6 +1072,13 @@ cmd_self_update() {
         rm -rf -- "$tmp_dir"
         return 1
     fi
+    if [[ -n "$(find "$tmp_dir/extracted" -type l -print -quit 2>/dev/null)" ]] || \
+       [[ -n "$(find "$tmp_dir/extracted" -type f -links +1 -print -quit 2>/dev/null)" ]]; then
+        error 'Extracted update contains symbolic or hard links; update cancelled.'
+        rm -rf -- "$tmp_dir"
+        return 1
+    fi
+
     local update_lib_dir=''
     if [[ -d "$tmp_dir/extracted/lib/ulpm" && -f "$tmp_dir/extracted/lib/ulpm/utils.sh" ]]; then
         update_lib_dir="$tmp_dir/extracted/lib/ulpm"
@@ -1021,6 +1099,12 @@ cmd_self_update() {
         rm -rf -- "$tmp_dir"
         return 1
     }
+    _self_update_safe_target "$bin_path" 'executable' || { rm -rf -- "$tmp_dir"; return 1; }
+    [[ "$bin_path" == */bin/ulpm ]] || {
+        error "Unexpected ULPM executable path: $bin_path"
+        rm -rf -- "$tmp_dir"
+        return 1
+    }
 
     if ! cp -a -- "$ULPM_LIB_DIR" "$backup_dir/lib" || ! cp -a -- "$bin_path" "$backup_dir/ulpm"; then
         error 'Could not backup current installation; update cancelled.'
@@ -1030,15 +1114,18 @@ cmd_self_update() {
     log 'Applying update payload...'
     if ! cp -a -- "$update_lib_dir/." "$ULPM_LIB_DIR/" || ! install -m 755 -- "$tmp_dir/extracted/bin/ulpm" "$bin_path"; then
         error 'Update failed; restoring previous ULPM files.'
-        rm -rf -- "$ULPM_LIB_DIR"
-        cp -a -- "$backup_dir/lib" "$ULPM_LIB_DIR" 2>/dev/null || error "WARNING: library rollback failed; backup remains at $backup_dir/lib"
-        cp -a -- "$backup_dir/ulpm" "$bin_path" 2>/dev/null || error "WARNING: executable rollback failed; backup remains at $backup_dir/ulpm"
+        if _self_update_safe_target "$ULPM_LIB_DIR" 'library directory'; then
+            rm -rf -- "$ULPM_LIB_DIR"
+            cp -a -- "$backup_dir/lib" "$ULPM_LIB_DIR" 2>/dev/null || error "WARNING: library rollback failed; backup remains at $backup_dir/lib"
+            cp -a -- "$backup_dir/ulpm" "$bin_path" 2>/dev/null || error "WARNING: executable rollback failed; backup remains at $backup_dir/ulpm"
+        else
+            error "WARNING: refusing unsafe rollback target; backup remains at $backup_dir"
+        fi
         rm -rf -- "$tmp_dir"
         return 1
     fi
     rm -rf -- "$tmp_dir"
-    info "ULPM files updated to $latest_tag."
-    warn 'The archive path was checked, but this function does not verify a publisher signature. Only update from a repository you trust.'
+    info "ULPM files updated to $latest_tag (checksum verified)."
     cmd_doctor
 }
 

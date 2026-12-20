@@ -860,6 +860,97 @@ B15_LOG="$TEST_TMP/xdg-bin-home-rm.log"
 assert_false "uninstall refuses an unsafe XDG_BIN_HOME before deleting" \
     grep -Fq '/usr/bin/ulpm' "$B15_LOG"
 
+# Verified self-update
+# shellcheck disable=SC2031
+SELF_TEST_HOME="$HOME"
+if command -v tar >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
+    _build_self_archive() {
+        local out="$1" kind="${2:-regular}" stage="$TEST_TMP/self-stage-$RANDOM"
+        mkdir -p "$stage/top/lib" "$stage/top/bin"
+        printf 'new-lib\n' > "$stage/top/lib/utils.sh"
+        printf 'new-bin\n' > "$stage/top/bin/ulpm"
+        case "$kind" in
+            symlink) ln -s /bin/sh "$stage/top/bin/link" ;;
+            hardlink) ln "$stage/top/lib/utils.sh" "$stage/top/lib/dup" ;;
+        esac
+        tar -czf "$out" -C "$stage" top
+    }
+    _self_update_run() (
+        local tag="$1" archive="$2" root="$TEST_TMP/self-update"
+        shift 2
+        rm -rf -- "$root"
+        mkdir -p "$root/lib" "$root/bin" "$root/cache"
+        printf 'old-lib\n' > "$root/lib/utils.sh"
+        printf 'old-bin\n' > "$root/bin/ulpm"
+        # shellcheck disable=SC2030
+        export ULPM_LIB_DIR="$root/lib" ULPM_ROOT_DIR="$root" ULPM_BIN="$root/bin/ulpm" \
+            ULPM_CACHE_HOME="$root/cache" ULPM_VERSION=1.0.0
+        fetch_github_api() {
+            jq -n --arg tag "$tag" '{tag_name:$tag,tarball_url:"https://api.github.com/repos/o/r/tarball/x"}'
+        }
+        get_github_token() { return 1; }
+        cmd_doctor() { return 0; }
+        curl() {
+            local dest=""
+            while (( $# )); do
+                case "$1" in
+                    -o) dest="$2"; shift 2 ;;
+                    -H) shift 2 ;;
+                    *) shift ;;
+                esac
+            done
+            cp -- "$archive" "$dest"
+        }
+        cmd_self_update "$@" > "$root/out" 2>&1
+    )
+
+    SELF_OK="$TEST_TMP/self-ok.tar.gz"
+    SELF_LINK="$TEST_TMP/self-link.tar.gz"
+    SELF_HARD="$TEST_TMP/self-hard.tar.gz"
+    _build_self_archive "$SELF_OK" regular
+    _build_self_archive "$SELF_LINK" symlink
+    _build_self_archive "$SELF_HARD" hardlink
+    SELF_SHA_OK="$(sha256sum "$SELF_OK" | awk '{print $1}')"
+    SELF_SHA_LINK="$(sha256sum "$SELF_LINK" | awk '{print $1}')"
+    SELF_SHA_HARD="$(sha256sum "$SELF_HARD" | awk '{print $1}')"
+    SELF_BAD_SHA='0000000000000000000000000000000000000000000000000000000000000000'
+
+    assert_false "self-update refuses an unconfirmed non-official repository" \
+        _self_update_run v1.0.1 "$SELF_OK" evil/repo --sha256 "$SELF_SHA_OK"
+    assert_true "non-official refusal names the target" \
+        grep -Fq 'evil/repo' "$TEST_TMP/self-update/out"
+    assert_false "self-update refuses a downgrade" \
+        _self_update_run v0.9.0 "$SELF_OK" --sha256 "$SELF_SHA_OK"
+    assert_true "downgrade refusal is explicit" \
+        grep -Fq 'not strictly newer' "$TEST_TMP/self-update/out"
+    assert_false "self-update requires a pinned checksum" \
+        _self_update_run v1.0.1 "$SELF_OK"
+    assert_true "missing checksum is explained" \
+        grep -Fq 'pinned SHA-256 is required' "$TEST_TMP/self-update/out"
+    assert_false "self-update refuses a checksum mismatch" \
+        _self_update_run v1.0.1 "$SELF_OK" --sha256 "$SELF_BAD_SHA"
+    assert_eq "checksum mismatch leaves the installation untouched" "old-lib" \
+        "$(cat "$TEST_TMP/self-update/lib/utils.sh")"
+    assert_false "self-update refuses an archive with a symlink" \
+        _self_update_run v1.0.1 "$SELF_LINK" --sha256 "$SELF_SHA_LINK"
+    assert_false "self-update refuses an archive with a hardlink" \
+        _self_update_run v1.0.1 "$SELF_HARD" --sha256 "$SELF_SHA_HARD"
+    assert_true "self-update applies a checksum-verified archive" \
+        _self_update_run v1.0.1 "$SELF_OK" --sha256 "$SELF_SHA_OK"
+    assert_eq "verified self-update replaced the library" "new-lib" \
+        "$(cat "$TEST_TMP/self-update/lib/utils.sh")"
+    assert_eq "verified self-update replaced the binary" "new-bin" \
+        "$(cat "$TEST_TMP/self-update/bin/ulpm")"
+    assert_false "self-update rollback guard refuses /" \
+        _self_update_safe_target / 'library directory'
+    assert_false "self-update rollback guard refuses HOME" \
+        _self_update_safe_target "$SELF_TEST_HOME" 'library directory'
+    assert_true "self-update rollback guard accepts a user install path" \
+        _self_update_safe_target "$SELF_TEST_HOME/.local/lib/ulpm" 'library directory'
+else
+    skip "verified self-update (tar or sha256sum not installed)"
+fi
+
 # Cryptography, trailer and publisher fingerprint
 if ! command -v openssl >/dev/null 2>&1; then
     fail "openssl is required for crypto tests"
@@ -909,6 +1000,7 @@ mkdir -p "$RUNTIMES_BASE/runtimes" \
     "$RUNTIMES_BASE/runtimes/org.example.runtime/1.0/$(detect_arch)/default/usr"
 
 _run_with_runtimes() {
+    # shellcheck disable=SC2031
     env ULPM_RUNTIMES_DIR="$RUNTIMES_BASE/runtimes" \
         bash -c "source '$ULPM_LIB_DIR/utils.sh'; source '$ULPM_LIB_DIR/sandbox.sh'; $1" >/dev/null 2>&1
 }
@@ -988,6 +1080,7 @@ assert_true "accept first install without pin" _manage_check_publisher_pin '' 'n
 assert_true "accept unchanged pin" _manage_check_publisher_pin 'samefp' 'samefp' demo
 assert_false "reject publisher key change" _manage_check_publisher_pin 'oldfp' 'newfp' demo
 assert_false "reject unsigned upgrade over a pinned app" _manage_check_publisher_pin 'oldfp' '' demo
+# shellcheck disable=SC2031
 assert_true "allow explicit key rotation" \
     env ULPM_ALLOW_KEY_ROTATION=1 bash -c "source '$ULPM_LIB_DIR/utils.sh'; source '$ULPM_LIB_DIR/manage.sh'; _manage_check_publisher_pin oldfp newfp demo >/dev/null 2>&1"
 
