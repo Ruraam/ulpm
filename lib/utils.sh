@@ -88,6 +88,40 @@ durable_write() {
     sync_dir "$dest_dir" || return 1
 }
 
+_ulpm_manifest_cap() {
+    local cap="${ULPM_MANIFEST_MAX_BYTES:-16777216}"
+    [[ "$cap" =~ ^[0-9]+$ ]] && (( cap > 0 )) || cap=16777216
+    printf '%s\n' "$cap"
+}
+
+_ulpm_icon_cap() {
+    local cap="${ULPM_ICON_MAX_BYTES:-33554432}"
+    [[ "$cap" =~ ^[0-9]+$ ]] && (( cap > 0 )) || cap=33554432
+    printf '%s\n' "$cap"
+}
+
+# Read one SquashFS member into $4 with a hard byte cap. The producer may be
+# truncated by SIGPIPE, so pipefail is disabled inside this helper only.
+ulpm_read_member_capped() {
+    local package="$1" member="$2" cap="$3" out="$4" size
+    [[ -n "$package" && -n "$member" && -n "$out" ]] || return 1
+    [[ "$cap" =~ ^[0-9]+$ ]] && (( cap > 0 )) || return 1
+    command -v unsquashfs >/dev/null 2>&1 || return 1
+    ( set +o pipefail; unsquashfs -cat "$package" "$member" 2>/dev/null | head -c "$((cap + 1))" > "$out" )
+    [[ -f "$out" ]] || return 1
+    size="$(wc -c < "$out" 2>/dev/null | tr -d ' ')"
+    if [[ ! "$size" =~ ^[0-9]+$ ]] || (( size > cap )); then
+        rm -f -- "$out"
+        error "Package member '$member' exceeds the ${cap}-byte limit."
+        return 1
+    fi
+    if (( size == 0 )); then
+        rm -f -- "$out"
+        return 3
+    fi
+    return 0
+}
+
 normalize_target() {
     local t="${1:-}" rest escape hex prefix ch decoded=''
     if [[ "$t" != file://* ]]; then
