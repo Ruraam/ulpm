@@ -100,7 +100,7 @@ manifest_validate_json() {
            else . end)
         | (if has("provenance") then
             (if (.provenance | type) == "object" then
-                ((.provenance | keys) - ["converter","source","upstream_sha256","generated"]) as $x
+                ((.provenance | keys) - ["converter","source","upstream_sha256","generated","debian_dependencies","maintainer_scripts"]) as $x
                 | if ($x|length) > 0 then bad("provenance: unknown field(s): " + ($x|join(", "))) else . end
              else bad("provenance must be an object") end)
            else . end)
@@ -245,6 +245,20 @@ manifest_validate_json() {
             error "Invalid manifest: provenance.upstream_sha256 must be 64 lowercase hex characters."
             return 1
         }
+        local dep script
+        while IFS= read -r dep; do
+            [[ -z "$dep" ]] || [[ "$dep" != *$'\n'* && "$dep" != *$'\r'* ]] || {
+                error "Invalid manifest: provenance.debian_dependencies entries must be single-line strings."
+                return 1
+            }
+        done < <(jq -r '.provenance.debian_dependencies[]?' <<< "$raw" 2>/dev/null || true)
+        while IFS= read -r script; do
+            [[ -z "$script" ]] && continue
+            case "$script" in
+                preinst|postinst|prerm|postrm) ;;
+                *) error "Invalid manifest: unknown maintainer script '$script'."; return 1 ;;
+            esac
+        done < <(jq -r '.provenance.maintainer_scripts[]?' <<< "$raw" 2>/dev/null || true)
     fi
 
     if jq -e 'has("permissions")' <<< "$raw" >/dev/null 2>&1; then
@@ -265,4 +279,18 @@ manifest_validate_file() {
     }
     raw="$(cat -- "$file")" || return 1
     manifest_validate_json "$raw"
+}
+
+manifest_provenance_summary() {
+    local raw="${1:-}"
+    jq -r '
+        .provenance |
+        "Converted package provenance: \(.converter) from \(.source) (upstream sha256 \(.upstream_sha256))",
+        (if ((.maintainer_scripts // []) | length) > 0
+         then "maintainer scripts present (NOT executed): " + ((.maintainer_scripts // []) | join(", "))
+         else empty end),
+        (if ((.debian_dependencies // []) | length) > 0
+         then "Debian dependencies recorded (not translated): " + ((.debian_dependencies // []) | join(", "))
+         else empty end)
+    ' <<< "$raw" 2>/dev/null || true
 }

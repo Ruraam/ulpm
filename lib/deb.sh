@@ -83,6 +83,31 @@ _deb_read_control_field() {
     fi
 }
 
+_deb_control_dependencies() {
+    local deb_path="$1" field value
+    for field in Depends Pre-Depends; do
+        value="$(_deb_read_control_field "$deb_path" "$field")"
+        [[ -n "$value" ]] || continue
+        tr ',' '\n' <<< "$value" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | grep -v '^$' || true
+    done
+}
+
+_deb_maintainer_scripts() {
+    local deb_path="$1" ctrl_tar decomp_cmd="cat"
+    if command -v dpkg-deb >/dev/null 2>&1; then
+        dpkg-deb --ctrl-tarfile "$deb_path" 2>/dev/null | tar -tf - 2>/dev/null || true
+    elif command -v ar >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
+        ctrl_tar="$(ar t "$deb_path" 2>/dev/null | grep '^control\.tar' | head -n 1)"
+        [[ -n "$ctrl_tar" ]] || return 0
+        case "$ctrl_tar" in
+            *.zst) command -v zstd >/dev/null 2>&1 && decomp_cmd="zstd -dc" ;;
+            *.xz)  command -v xz >/dev/null 2>&1 && decomp_cmd="xz -dc" ;;
+            *.gz)  command -v gzip >/dev/null 2>&1 && decomp_cmd="gzip -dc" ;;
+        esac
+        ar p "$deb_path" "$ctrl_tar" | $decomp_cmd 2>/dev/null | tar -tf - 2>/dev/null || true
+    fi | grep -E '(^|/)(preinst|postinst|prerm|postrm)$' | sed 's|.*/||' | sort -u
+}
+
 _deb_write_apprun() {
     local root_dir="$1" rel_target="$2"
     cat <<EOF > "$root_dir/AppRun"
@@ -205,11 +230,13 @@ _deb_download_direct_lib_deps() {
     local package_name="${1:-}"
     local target_dir="${2:-.}"
     [[ -n "$package_name" ]] || return 0
-    command -v apt-cache >/dev/null 2>&1 || return 0
-    command -v apt-get >/dev/null 2>&1 || return 0
+    if ! command -v apt-cache >/dev/null 2>&1 || ! command -v apt-get >/dev/null 2>&1; then
+        error "Cannot resolve Debian library dependencies without apt-cache/apt-get."
+        return 1
+    fi
 
     local tmp_dep_file
-    tmp_dep_file="$(mktemp "${ULPM_CACHE_HOME:-/tmp}/apt_deps.XXXXXX")" || return 0
+    tmp_dep_file="$(mktemp "${ULPM_CACHE_HOME:-/tmp}/apt_deps.XXXXXX")" || return 1
 
     apt-cache depends --no-recommends --no-suggests "$package_name" 2>/dev/null \
     | awk '/^[[:space:]]*Depends:[[:space:]]+(lib|[a-z0-9+-]+lib)/{print $2}' \
@@ -227,7 +254,10 @@ _deb_download_direct_lib_deps() {
 
     if (( ${#deps[@]} > 0 )); then
         log "Downloading ${#deps[@]} library dependency package(s)..."
-        ( cd "$target_dir" && apt-get download "${deps[@]}" 2>/dev/null ) || true
+        ( cd "$target_dir" && apt-get download "${deps[@]}" 2>/dev/null ) || {
+            error "Failed to download Debian library dependency package(s)."
+            return 1
+        }
     fi
 }
 
@@ -352,7 +382,7 @@ _cmd_deb_pack_work() (
 
         if [[ -n "$extracted_name" ]]; then
             log "Resolving direct library dependencies for '$extracted_name'..."
-            _deb_download_direct_lib_deps "$extracted_name" "$deb_dir" || true
+            _deb_download_direct_lib_deps "$extracted_name" "$deb_dir" || return 1
         fi
     else
         # CASE 2: APT package name
@@ -367,7 +397,7 @@ _cmd_deb_pack_work() (
                 exit 1
             fi
         ) || return 1
-        _deb_download_direct_lib_deps "$pkg_input" "$deb_dir"
+        _deb_download_direct_lib_deps "$pkg_input" "$deb_dir" || return 1
     fi
 
     shopt -s nullglob
@@ -391,14 +421,39 @@ _cmd_deb_pack_work() (
         [[ -n "$pkg_ver" ]] || pkg_ver="$(_deb_read_control_field "${downloaded_debs[0]}" Version)"
     fi
 
-    # Strip Debian Epoch (e.g. "1:2.0.4" -> "2.0.4") to maintain valid SemVer/filename format
-    pkg_ver="${pkg_ver#*:}"
-    pkg_ver="$(printf '%s' "${pkg_ver:-1.0.0}" | tr -cd 'A-Za-z0-9.+_:~-')"
+    [[ -n "$pkg_ver" ]] || {
+        error "Could not read the Debian Version field; refusing to convert."
+        return 1
+    }
+    # Keep the Debian epoch and revision: 1:2.0-1 must stay distinguishable
+    # from 2.0-1 in the manifest and version ordering.
+    pkg_ver="$(printf '%s' "$pkg_ver" | tr -cd 'A-Za-z0-9.+_:~-')"
 
     local primary_deb="${downloaded_debs[0]}" upstream_hash provenance_json
+    local -a debian_deps=() maintainer_scripts=()
+    local dep script
+    while IFS= read -r dep; do
+        [[ -n "$dep" ]] && debian_deps+=("$dep")
+    done < <(for deb_file in "${downloaded_debs[@]}"; do _deb_control_dependencies "$deb_file"; done | sort -u)
+    while IFS= read -r script; do
+        [[ -n "$script" ]] && maintainer_scripts+=("$script")
+    done < <(for deb_file in "${downloaded_debs[@]}"; do _deb_maintainer_scripts "$deb_file"; done | sort -u)
+
+    if (( ${#maintainer_scripts[@]} > 0 )); then
+        warn "Debian maintainer scripts are NOT executed by ULPM: ${maintainer_scripts[*]}"
+        warn "Their presence is recorded in the manifest provenance."
+    fi
+    if (( ${#debian_deps[@]} > 0 )); then
+        warn "Debian dependencies are recorded but not translated into ULPM dependencies:"
+        printf '  - %s\n' "${debian_deps[@]}" >&2
+    fi
+
     upstream_hash="$(sha256sum "$primary_deb" | awk '{print $1}')"
     provenance_json="$(jq -cn --arg src "${deb_url:-$pkg_input}" --arg hash "$upstream_hash" \
-        '{converter:"deb-pack", source:$src, upstream_sha256:$hash}')" || return 1
+        --argjson deps "$(printf '%s\n' "${debian_deps[@]}" | jq -R . | jq -s 'map(select(length > 0))')" \
+        --argjson scripts "$(printf '%s\n' "${maintainer_scripts[@]}" | jq -R . | jq -s 'map(select(length > 0))')" \
+        '{converter:"deb-pack", source:$src, upstream_sha256:$hash,
+          debian_dependencies:$deps, maintainer_scripts:$scripts}')" || return 1
 
     log "Extracting ${#downloaded_debs[@]} package archive(s)..."
     native_arch="$(dpkg --print-architecture 2>/dev/null || detect_arch 2>/dev/null || true)"
@@ -409,7 +464,8 @@ _cmd_deb_pack_work() (
             continue
         fi
         if ! _deb_extract_archive "$deb_file" "$root_dir"; then
-            warn "Failed to extract archive: $(basename "$deb_file")"
+            error "Failed to extract archive: $(basename "$deb_file")"
+            return 1
         fi
     done
 

@@ -389,13 +389,17 @@ _ulpm_canonical_version() {
 }
 
 semver_compare() {
-    local v1="${1:-0}" v2="${2:-0}"
+    local v1="${1:-0}" v2="${2:-0}" e1=0 e2=0
     if [[ "$v1" == "$v2" ]]; then
         return 0
     fi
 
-    v1="${v1#*:}"
-    v2="${v2#*:}"
+    if [[ "$v1" == *:* ]]; then e1="${v1%%:*}"; v1="${v1#*:}"; fi
+    if [[ "$v2" == *:* ]]; then e2="${v2%%:*}"; v2="${v2#*:}"; fi
+    [[ "$e1" =~ ^[0-9]+$ ]] || e1=0
+    [[ "$e2" =~ ^[0-9]+$ ]] || e2=0
+    if (( e1 > e2 )); then return 1; fi
+    if (( e1 < e2 )); then return 2; fi
 
     if command -v dpkg >/dev/null 2>&1; then
         if dpkg --compare-versions "$v1" eq "$v2"; then return 0; fi

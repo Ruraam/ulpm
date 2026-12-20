@@ -48,6 +48,8 @@ source "$ULPM_LIB_DIR/stream.sh"
 
 # shellcheck source=lib/pack.sh
 source "$ULPM_LIB_DIR/pack.sh"
+# shellcheck source=lib/deb.sh
+source "$ULPM_LIB_DIR/deb.sh"
 
 TESTS=0
 PASSED=0
@@ -1295,6 +1297,64 @@ if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&
         env ULPM_MANIFEST_MAX_BYTES=128 bash -c "source '$ULPM_LIB_DIR/utils.sh'; source '$ULPM_LIB_DIR/permissions.sh'; source '$ULPM_LIB_DIR/manifest.sh'; source '$ULPM_LIB_DIR/pack.sh'; read_package_manifest '$MANIFEST_CAP_PKG' >/dev/null"
 else
     skip "manifest size cap (squashfs-tools not installed)"
+fi
+
+# Faithful Debian conversion (#15)
+EPOCH_CMP=0
+semver_compare '1:2.0-1' '2.0-1' || EPOCH_CMP=$?
+assert_eq "Debian epoch sorts above a version without epoch" "1" "$EPOCH_CMP"
+EPOCH_CMP=0
+semver_compare '2.0-1' '1:2.0-1' || EPOCH_CMP=$?
+assert_eq "Debian epoch ordering is symmetric" "2" "$EPOCH_CMP"
+
+if command -v dpkg-deb >/dev/null 2>&1; then
+    DEB_FIXTURE_ROOT="$TEST_TMP/deb-fixture"
+    DEB_FIXTURE="$TEST_TMP/ulpm-fixture_1:2.0-1_all.deb"
+    DEB_FIXTURE_OUT="$TEST_TMP/ulpm-fixture.lpk"
+    mkdir -p "$DEB_FIXTURE_ROOT/DEBIAN" "$DEB_FIXTURE_ROOT/usr/bin"
+    chmod 755 "$DEB_FIXTURE_ROOT" "$DEB_FIXTURE_ROOT/DEBIAN"
+    cat > "$DEB_FIXTURE_ROOT/DEBIAN/control" <<'EOF'
+Package: ulpm-fixture
+Version: 1:2.0-1
+Architecture: all
+Maintainer: ULPM Test <test@example.invalid>
+Depends: libdemo (>= 1.0), otherpkg
+Pre-Depends: predemo
+Description: ULPM conversion fixture
+EOF
+    printf '#!/bin/sh\nexit 0\n' > "$DEB_FIXTURE_ROOT/DEBIAN/preinst"
+    chmod 755 "$DEB_FIXTURE_ROOT/DEBIAN/preinst"
+    printf '#!/bin/sh\nexit 0\n' > "$DEB_FIXTURE_ROOT/usr/bin/ulpm-fixture"
+    chmod 755 "$DEB_FIXTURE_ROOT/usr/bin/ulpm-fixture"
+    dpkg-deb --build "$DEB_FIXTURE_ROOT" "$DEB_FIXTURE" >/dev/null 2>&1
+    DEB_FIXTURE_HASH="$(sha256sum "$DEB_FIXTURE" | awk '{print $1}')"
+
+    DEB_PACK_OUT=""; DEB_PACK_RC=0
+    DEB_PACK_OUT="$(cmd_deb_pack "$DEB_FIXTURE" ulpm-fixture "$DEB_FIXTURE_OUT" 2>&1)" || DEB_PACK_RC=$?
+    if (( DEB_PACK_RC == 0 )); then
+        pass "convert a Debian fixture"
+    else
+        fail "convert a Debian fixture (got: ${DEB_PACK_OUT//$'\n'/ })"
+    fi
+    DEB_MANIFEST="$(unsquashfs -cat "$DEB_FIXTURE_OUT" meta/manifest.json 2>/dev/null || true)"
+    assert_eq "Debian epoch is preserved in the manifest" "1:2.0-1" \
+        "$(jq -r '.version' <<< "$DEB_MANIFEST")"
+    assert_eq "conversion records its provenance" "deb-pack" \
+        "$(jq -r '.provenance.converter' <<< "$DEB_MANIFEST")"
+    assert_eq "conversion records the upstream hash" "$DEB_FIXTURE_HASH" \
+        "$(jq -r '.provenance.upstream_sha256' <<< "$DEB_MANIFEST")"
+    assert_eq "conversion records the origin" "$DEB_FIXTURE" \
+        "$(jq -r '.provenance.source' <<< "$DEB_MANIFEST")"
+    assert_true "conversion records Debian dependencies" \
+        jq -e '.provenance.debian_dependencies | index("libdemo (>= 1.0)") != null' <<< "$DEB_MANIFEST"
+    assert_true "conversion records maintainer scripts" \
+        jq -e '.provenance.maintainer_scripts | index("preinst") != null' <<< "$DEB_MANIFEST"
+    assert_true "inspect reports the maintainer script presence" \
+        grep -Fq 'maintainer scripts present (NOT executed)' <(cmd_inspect "$DEB_FIXTURE_OUT" 2>&1 || true)
+else
+    for _deb_skip in 1 2 3 4 5 6 7 8; do
+        skip "Debian conversion fidelity (dpkg-deb not installed)"
+    done
 fi
 
 # Packaging rootfs detection and ELF bundling bounds (#14)

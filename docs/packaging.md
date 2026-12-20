@@ -138,19 +138,20 @@ Accepted inputs:
 Behavior:
 
 1. Downloads the primary package with `apt-get download` or `curl`.
-2. Reads `Package`, `Version` and `Architecture` from the Debian control metadata.
-3. Downloads direct library `Depends` available through APT (best effort).
-4. Skips packages whose architecture does not match the host.
-5. Extracts the archives into a staging root.
+2. Reads `Package`, `Version` and `Architecture` from the Debian control metadata. The Debian epoch and revision are preserved (`1:2.0-1` stays distinct from `2.0-1`).
+3. Records `Depends`/`Pre-Depends` in the manifest provenance and downloads direct library dependencies available through APT. A download or control-read failure aborts the conversion.
+4. Skips packages whose architecture does not match the host (reported).
+5. Extracts the archives into a staging root; an extraction failure aborts the conversion.
 6. Creates an `AppRun` that sets `PATH` and `LD_LIBRARY_PATH`.
 7. Removes host-provided core, graphics, audio and display libraries.
-8. Calls `ulpm pack` with `--provenance` recording `deb-pack`, the source URL/path and the SHA-256 of the upstream `.deb`, then bundles remaining libraries and signs the result.
+8. Calls `ulpm pack` with `--provenance` recording `deb-pack`, the source URL/path, the SHA-256 of the upstream `.deb`, the Debian dependency list and any maintainer scripts, then bundles remaining libraries and signs the result.
+
+Maintainer scripts (`preinst`, `postinst`, `prerm`, `postrm`) are **never executed**. Their presence is recorded in the manifest and shown by `ulpm inspect`; the converted package will not replay them.
 
 Limitations:
 
-- Dependency resolution is best-effort and based on APT metadata; non-library dependencies may need manual additions.
-- Debian maintainer scripts (`postinst`, `prerm`, ...) are not executed.
-- Epoch prefixes are stripped from versions.
+- Debian dependencies are recorded and displayed but are not automatically translated into ULPM dependency IDs; non-library dependencies may need manual additions or runtime support.
+- Debian maintainer scripts are not executed and are not replayed by the converted package.
 - A package that relies on host system services may need manifest permission changes or runtime files.
 
 ## AppImage and archive handling
