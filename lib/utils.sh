@@ -347,6 +347,13 @@ find_host_loader() {
 # Semantic Version Comparison Engine (Deterministic, Pure Bash Fallback)
 # ------------------------------------------------------------------------------
 
+_ulpm_canonical_version() {
+    local v="${1:-}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s\n' "$v"
+}
+
 semver_compare() {
     local v1="${1:-0}" v2="${2:-0}"
     if [[ "$v1" == "$v2" ]]; then

@@ -110,7 +110,7 @@ export ULPM_LOCK="${ULPM_LOCK:-$ULPM_LOCK_FILE}"
 _no_state_init=0
 case "${1:-}" in
     -v|--version|version|-h|--help|help|completion|\
-    list|-l|info|history|permissions|perms|deps|doctor)
+    list|-l|info|history|permissions|perms|revocations|deps|doctor)
         _no_state_init=1
         ;;
 esac
@@ -186,6 +186,8 @@ Execution & Sandbox:
   stream <url|repo> [flags] [-- args...]       Execute application ephemerally directly in RAM
   override <app> [options]                     Configure persistent permission overrides
   permissions [show|grant|revoke|reset] <app> Show, grant, revoke or reset consented sandbox permissions
+  revocations <list|clear> [--issuer <fp>|--all]
+                                               Inspect or locally cancel signed revocations
   runtime <list|install> [runtime.lpk]         Manage shared runtime layers (ID/Ver/Arch/ABI)
 
 Packaging & Distribution:
@@ -270,6 +272,8 @@ main() {
         override)         _dispatch cmd_override override "$@" ;;
         permissions|perms)
                           _dispatch cmd_permissions permissions "$@" ;;
+        revocations)
+                          _dispatch cmd_revocations revocations "$@" ;;
         runtime)          _dispatch cmd_runtime runtime "$@" ;;
         pack)             _dispatch cmd_pack pack "$@" ;;
         deb-pack|deb_pack)

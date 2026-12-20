@@ -610,12 +610,19 @@ assert_false "HTTP repository add requires explicit opt-in" \
     cmd_repo add httprepo 'http://example.invalid/repo' "$TEST_TMP/repo12-publisher.pub"
 
 REPO12_REVOKED_KEY='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-printf '{"keys":["%s"],"packages":[{"id":"io.lpk.bad","version":"1.0.0","arch":"all"}]}\n' \
-    "$REPO12_REVOKED_KEY" > "$REPO12_SRC/revocations.json"
+REPO12_ISSUER2="$(_repo_get_fingerprint "$REPO12_PUB2")"
+printf '{"keys":["%s","%s"],"packages":[{"id":"io.lpk.self","version":"1:2.0~rc1","arch":"x86_64"},{"id":"io.lpk.foreign","version":"1.0.0","arch":"all"}]}\n' \
+    "$REPO12_ISSUER2" "$REPO12_REVOKED_KEY" > "$REPO12_SRC/revocations.json"
 _repo12_publish "$REPO12_REMOTE2" "$REPO12_PRIV2"
 assert_true "index with revocations is accepted" cmd_repo update legacyrepo
-assert_true "revoked key is recorded" _ulpm_key_is_revoked "$REPO12_REVOKED_KEY"
-assert_true "revoked package version is recorded" _ulpm_package_is_revoked io.lpk.bad 1.0.0 all
+assert_true "self key revocation is recorded" _ulpm_key_is_revoked "$REPO12_ISSUER2"
+assert_false "a repository cannot revoke another publisher key" _ulpm_key_is_revoked "$REPO12_REVOKED_KEY"
+assert_true "revoked package matches a normalized architecture alias" \
+    _ulpm_package_is_revoked io.lpk.self '1:2.0~rc1' amd64 "$REPO12_ISSUER2"
+assert_false "revoked package does not match a stripped version" \
+    _ulpm_package_is_revoked io.lpk.self '2.0rc1' all "$REPO12_ISSUER2"
+assert_false "a repository cannot revoke another publisher package" \
+    _ulpm_package_is_revoked io.lpk.foreign 1.0.0 all "$REPO12_REVOKED_KEY"
 
 REPO12_PRE_REVOCATION="$TEST_TMP/repo12-pre-revocation"
 mkdir -p "$REPO12_PRE_REVOCATION"
@@ -623,11 +630,25 @@ cp -- "$REPO12_REMOTE2/index.json" "$REPO12_REMOTE2/index.json.sig" "$REPO12_PRE
 rm -f "$REPO12_SRC/revocations.json"
 _repo12_publish "$REPO12_REMOTE2" "$REPO12_PRIV2"
 cmd_repo update legacyrepo >/dev/null 2>&1 || true
-assert_true "revocation survives a later index that omits it" _ulpm_key_is_revoked "$REPO12_REVOKED_KEY"
+assert_true "revocation survives a later index that omits it" _ulpm_key_is_revoked "$REPO12_ISSUER2"
 cp -- "$REPO12_PRE_REVOCATION/index.json" "$REPO12_PRE_REVOCATION/index.json.sig" "$REPO12_REMOTE2/"
 TXN12_RC=0; cmd_repo update legacyrepo >/dev/null 2>&1 || TXN12_RC=$?
 assert_eq "replaying a pre-revocation index is refused" "1" "$TXN12_RC"
-assert_true "replayed index cannot undo a revocation" _ulpm_key_is_revoked "$REPO12_REVOKED_KEY"
+assert_true "replayed index cannot undo a revocation" _ulpm_key_is_revoked "$REPO12_ISSUER2"
+
+assert_true "operator can locally clear an issuer's revocations" \
+    cmd_revocations clear --issuer "$REPO12_ISSUER2"
+assert_false "cleared key revocation is gone" _ulpm_key_is_revoked "$REPO12_ISSUER2"
+assert_false "cleared package revocation is gone" \
+    _ulpm_package_is_revoked io.lpk.self '1:2.0~rc1' amd64 "$REPO12_ISSUER2"
+
+printf '{"keys":["%s"],"packages":[{"id":"io.lpk.legacy","version":"1.0.0","arch":"all"}]}\n' \
+    "$REPO12_REVOKED_KEY" > "$ULPM_CONFIG_HOME/revoked.json"
+assert_false "legacy unscoped key revocation is not enforced" _ulpm_key_is_revoked "$REPO12_REVOKED_KEY"
+assert_false "legacy unscoped package revocation is not enforced" \
+    _ulpm_package_is_revoked io.lpk.legacy 1.0.0 all "$REPO12_REVOKED_KEY"
+assert_eq "legacy entries are retained for inspection" "2" \
+    "$(_ulpm_revocations_normalized | jq '.legacy | length')"
 
 _count_trusted_fp() {
     local fp="$1" f n=0

@@ -750,7 +750,7 @@ cmd_install() {
         error "Invalid application ID in package manifest: $app_id"
         return 1
     }
-    app_version="$(printf '%s' "$app_version" | tr -cd 'A-Za-z0-9.+_-')"
+    app_version="$(printf '%s' "$app_version" | tr -cd 'A-Za-z0-9.+_:~-')"
     [[ -n "$app_version" && ${#app_version} -le 64 ]] || app_version="1.0.0"
 
     local apps_dir="${ULPM_APPS_DIR:-$HOME/.local/share/ulpm/apps}"
@@ -764,7 +764,7 @@ cmd_install() {
         error "Refusing to install '$app_id': its publisher key is revoked (${new_publisher_fp:-unsigned})."
         return 1
     fi
-    if _ulpm_package_is_revoked "$app_id" "$app_version" "$app_arch"; then
+    if _ulpm_package_is_revoked "$app_id" "$app_version" "$app_arch" "$new_publisher_fp"; then
         _manage_cleanup_install "$tmp_lpk" ""
         error "Refusing to install '$app_id' $app_version ($app_arch): this version is revoked."
         return 1
@@ -866,7 +866,7 @@ cmd_install() {
         old_version="$(awk -F'|' -v id="$app_id" '$1 == id { print $3; exit }' "$db_file")"
         old_origin="$(awk -F'|' -v id="$app_id" '$1 == id { print $5; exit }' "$db_file")"
     fi
-    old_version="$(printf '%s' "$old_version" | tr -cd 'A-Za-z0-9.+_-')"
+    old_version="$(printf '%s' "$old_version" | tr -cd 'A-Za-z0-9.+_:~-')"
     if [[ -n "$old_version" && "$old_version" != "$app_version" ]]; then
         local cmp_down=0
         semver_compare "$old_version" "$app_version" || cmp_down=$?
@@ -1056,6 +1056,14 @@ cmd_rollback() {
     current_publisher_fp="$(_db_get_publisher_by_id "$db_file" "$app_id" 2>/dev/null || true)"
     if ! _manage_check_publisher_pin "$current_publisher_fp" "$roll_publisher_fp" "$roll_name"; then
         release_lock
+        return 1
+    fi
+    local roll_arch
+    roll_arch="$(jq -r '.arch // "all"' <<< "$(_get_pkg_manifest "$roll_pkg" 2>/dev/null || printf '{}')" 2>/dev/null || printf 'all')"
+    if _ulpm_key_is_revoked "$roll_publisher_fp" || \
+       _ulpm_package_is_revoked "$app_id" "$roll_ver" "$roll_arch" "$roll_publisher_fp"; then
+        release_lock
+        error "Refusing rollback: the historical package signer or version is revoked."
         return 1
     fi
 
