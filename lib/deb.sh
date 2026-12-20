@@ -395,6 +395,11 @@ _cmd_deb_pack_work() (
     pkg_ver="${pkg_ver#*:}"
     pkg_ver="$(printf '%s' "${pkg_ver:-1.0.0}" | tr -cd 'A-Za-z0-9.+_:~-')"
 
+    local primary_deb="${downloaded_debs[0]}" upstream_hash provenance_json
+    upstream_hash="$(sha256sum "$primary_deb" | awk '{print $1}')"
+    provenance_json="$(jq -cn --arg src "${deb_url:-$pkg_input}" --arg hash "$upstream_hash" \
+        '{converter:"deb-pack", source:$src, upstream_sha256:$hash}')" || return 1
+
     log "Extracting ${#downloaded_debs[@]} package archive(s)..."
     native_arch="$(dpkg --print-architecture 2>/dev/null || detect_arch 2>/dev/null || true)"
     for deb_file in "${downloaded_debs[@]}"; do
@@ -462,5 +467,5 @@ _cmd_deb_pack_work() (
     \) -delete 2>/dev/null || true
 
     log "Handing over assembled Debian payload to bundler (Version: $pkg_ver)..."
-    cmd_pack "${extra_pack_flags[@]}" "$root_dir" "$app_name" "$out_pkg" "$pkg_ver"
+    cmd_pack "${extra_pack_flags[@]}" --provenance "$provenance_json" "$root_dir" "$app_name" "$out_pkg" "$pkg_ver"
 )

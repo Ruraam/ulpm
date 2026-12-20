@@ -834,10 +834,14 @@ cmd_install() {
             return 1
         }
     fi
+    local provenance_note=""
+    if jq -e 'has("provenance")' <<< "$manifest_raw" >/dev/null 2>&1; then
+        provenance_note="$(jq -r '"\(.converter) from \(.source) (upstream sha256 \(.upstream_sha256))"' <<< "$manifest_raw")"
+    fi
     if (( accept_permissions )); then
         consent_ready=1
     elif [[ "${ULPM_TRANSACTION_ACTIVE:-0}" != 1 ]] && \
-         _ulpm_consent_ask "$app_id" "$requested_json" "$profile_name"; then
+         _ulpm_consent_ask "$app_id" "$requested_json" "$profile_name" "$provenance_note"; then
         consent_ready=1
     fi
 
@@ -1617,5 +1621,8 @@ cmd_inspect() {
         error 'Could not read package manifest.'
         return 1
     }
+    if jq -e 'has("provenance")' <<< "$manifest" >/dev/null 2>&1; then
+        warn "Converted package provenance: $(jq -r '"\(.converter) from \(.source) (upstream sha256 \(.upstream_sha256))"' <<< "$manifest")"
+    fi
     printf '%s\n' "$manifest" | jq .
 }

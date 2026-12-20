@@ -1114,7 +1114,11 @@ lpk_run_isolated() {
         return 1
     fi
 
-    granted_json="$(_ulpm_consent_resolve "$app_id" "$requested_json" "${publisher_fp:-unknown}" "$profile_name")" || {
+    local provenance_note=""
+    if jq -e 'has("provenance")' <<< "$effective_json" >/dev/null 2>&1; then
+        provenance_note="$(jq -r '"\(.converter) from \(.source) (upstream sha256 \(.upstream_sha256))"' <<< "$effective_json" 2>/dev/null || true)"
+    fi
+    granted_json="$(_ulpm_consent_resolve "$app_id" "$requested_json" "${publisher_fp:-unknown}" "$profile_name" "$provenance_note")" || {
         error "Could not resolve consented permissions for '$app_id'."
         _cleanup_sandbox_instance
         trap - EXIT

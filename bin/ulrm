@@ -37,7 +37,58 @@ check_ulpm() {
     command -v ulpm >/dev/null 2>&1 || error "ulpm is not installed or not in PATH"
 }
 
+_ulrm_valid_key_name() {
+    [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ && "${1:-}" != *..* ]]
+}
+
+_ulrm_require_key_name() {
+    _ulrm_valid_key_name "$KEY_NAME" || error "Invalid KEY_NAME (single path component, 1-64 safe characters): $KEY_NAME"
+}
+
+_ulrm_valid_owner_repo() {
+    [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ && "${1:-}" != *..* ]]
+}
+
+_ulrm_valid_branch() {
+    [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "${1:-}" != *..* && "${1:-}" != -* ]]
+}
+
+_ulrm_placeholder() {
+    case "${1:-}" in
+        *your-user*|*user@server*|*example.com*|*'<'*'>'*) return 0 ;;
+    esac
+    return 1
+}
+
+_ulrm_verify_repository() {
+    local index="$PACKAGES_DIR/index.json" sig="$PACKAGES_DIR/index.json.sig" pub
+    pub="${PUBLIC_KEY}"
+    [[ -f "$index" && -f "$sig" ]] || error "Repository index or signature is missing in $PACKAGES_DIR"
+    [[ -f "$pub" ]] || error "Repository public key is missing: $pub"
+    command -v openssl >/dev/null 2>&1 || error "openssl is required to verify the repository index"
+    openssl pkeyutl -verify -rawin -pubin -inkey "$pub" -sigfile "$sig" -in "$index" >/dev/null 2>&1 \
+        || error "Repository index signature verification failed for $index"
+
+    local id version file hash got
+    while IFS=$'\t' read -r id version file hash; do
+        [[ -n "$file" ]] || continue
+        [[ -f "$PACKAGES_DIR/$file" ]] || error "Index references a missing package file: $file"
+        got="$(sha256sum "$PACKAGES_DIR/$file" | awk '{print $1}')"
+        [[ "$got" == "$hash" ]] || error "SHA-256 mismatch for indexed package: $file"
+        ulpm verify "$PACKAGES_DIR/$file" >/dev/null 2>&1 \
+            || error "Package is not valid and trusted: $id $version ($file)"
+    done < <(jq -r '.packages[]? | [.id,.version,.file,.sha256] | @tsv' "$index")
+
+    local pkg
+    shopt -s nullglob
+    for pkg in "$PACKAGES_DIR"/*.lpk; do
+        ulpm verify "$pkg" >/dev/null 2>&1 || error "Package is not valid and trusted: $(basename "$pkg")"
+    done
+    shopt -u nullglob
+}
+
 cmd_init() {
+_ulrm_require_key_name
 check_ulpm
 mkdir -p "$PACKAGES_DIR"
 mkdir -p "$KEY_DIR"
@@ -68,12 +119,13 @@ check_ulpm
 
 mkdir -p "$PACKAGES_DIR"
 
-local dest is_signed
+local dest is_signed added=0
 for pkg in "$@"; do
 [[ -f "$pkg" ]] || { warn "File not found: $pkg"; continue; }
 
 dest="$PACKAGES_DIR/$(basename "$pkg")"
 cp -f -- "$pkg" "$dest"
+added=$((added + 1))
 info "Copied: $(basename "$pkg")"
 
 is_signed=0
@@ -82,16 +134,19 @@ is_signed=1
 fi
 
 if ((is_signed == 0 )); then
+_ulrm_require_key_name
 [[ -f "$PRIVATE_KEY" ]] || error "Cannot sign package: private key not found ($PRIVATE_KEY)"
 info "Signing package $(basename "$dest")..."
 ulpm sign "$dest" "$PRIVATE_KEY"
 fi
 done
 
+(( added > 0 )) || error "No package was added."
 info "Packages added. Run '$0 rebuild' to update the index."
 }
 
 cmd_rebuild() {
+_ulrm_require_key_name
 check_ulpm
 [[ -d "$PACKAGES_DIR" ]] || error "Packages directory not found: $PACKAGES_DIR"
 [[ -f "$PRIVATE_KEY" ]] || error "Private key not found: $PRIVATE_KEY"
@@ -117,6 +172,8 @@ fi
 
 cmd_publish() {
 [[ -f "$PACKAGES_DIR/index.json" ]]|| error "Index missing. Run '$0 rebuild' first"
+check_ulpm
+_ulrm_verify_repository
 
 case "$PUBLISH_METHOD" in
 local)
@@ -127,14 +184,20 @@ echo "  ulpm repo add $REPO_NAME $PACKAGES_DIR $PACKAGES_DIR/${KEY_NAME}.pub"
 ;;
 
 rsync)
+[[ -n "$REMOTE_PATH" && "$REMOTE_PATH" != -* && "$REMOTE_PATH" != *$'\n'* && "$REMOTE_PATH" != *$'\r'* ]] \
+    || error "Unsafe REMOTE_PATH: $REMOTE_PATH"
+_ulrm_placeholder "$REMOTE_PATH" && error "REMOTE_PATH still contains a placeholder: $REMOTE_PATH"
 info "Publishing via rsync to $REMOTE_PATH"
-rsync -avz --delete "$PACKAGES_DIR/" "$REMOTE_PATH"
+rsync -avz --delete -- "$PACKAGES_DIR/" "$REMOTE_PATH"
 info "Publish completed."
 ;;
 
 github)
 command -v git >/dev/null 2>&1 || error "git is required"
 command -v gh >/dev/null 2>&1 || warn "gh (GitHub CLI) is recommended for easier authentication"
+_ulrm_valid_owner_repo "$GITHUB_REPO" || error "Invalid GITHUB_REPO: $GITHUB_REPO"
+_ulrm_valid_branch "$GITHUB_BRANCH" || error "Invalid GITHUB_BRANCH: $GITHUB_BRANCH"
+_ulrm_placeholder "$GITHUB_REPO" && error "GITHUB_REPO still contains a placeholder: $GITHUB_REPO"
 
 info "Preparing GitHub Pages publish..."
 
@@ -158,8 +221,8 @@ git -C "$gh_dir" pull origin "$GITHUB_BRANCH" || true
 else
 mkdir -p "$REPO_DIR"
 git clone --branch "$GITHUB_BRANCH" --single-branch \
-"$repo_url" "$gh_dir" 2>/dev/null \
-|| git clone "$repo_url" "$gh_dir"
+-- "$repo_url" "$gh_dir" 2>/dev/null \
+|| git clone -- "$repo_url" "$gh_dir"
 git -C "$gh_dir" checkout -B "$GITHUB_BRANCH"
 fi
 

@@ -448,7 +448,7 @@ _ulpm_permissions_describe() {
 # Ask the user to grant the requested permissions. Only an interactive
 # terminal gets a prompt; everything else declines (least privilege).
 _ulpm_consent_ask() {
-    local app_id="${1:-}" requested="${2:-}" profile="${3:-}" tty=/dev/tty answer
+    local app_id="${1:-}" requested="${2:-}" profile="${3:-}" provenance="${4:-}" tty=/dev/tty answer
     local dl_mode dl_target=""
     [[ -t 0 && -r "$tty" ]] || return 1
     dl_mode="$(jq -r '.filesystem.downloads // "none"' <<< "$requested" 2>/dev/null || printf 'none')"
@@ -462,6 +462,9 @@ _ulpm_consent_ask() {
             printf '  downloads (%s) resolved target: %s\n' "$dl_mode" "${dl_target:-<unavailable or refused>}"
         fi
         [[ -n "$profile" ]] && printf '  explicit compatibility profile: %s\n' "$profile"
+        if [[ -n "$provenance" ]]; then
+            printf '  package provenance (converted, not first-party): %s\n' "$(printf '%s' "$provenance" | cat -v)"
+        fi
         printf 'Grant these permissions? [y/N] '
     } > "$tty"
     IFS= read -r answer < "$tty" || return 1
@@ -474,12 +477,12 @@ _ulpm_consent_ask() {
 # Resolve the granted set for a run: valid stored consent, else an interactive
 # prompt, else least privilege. Never grants implicitly.
 _ulpm_consent_resolve() {
-    local app_id="${1:-}" requested="${2:-}" publisher="${3:-unknown}" profile="${4:-}" granted
+    local app_id="${1:-}" requested="${2:-}" publisher="${3:-unknown}" profile="${4:-}" provenance="${5:-}" granted
     if granted="$(_ulpm_consent_load "$app_id" "$requested" "$publisher")"; then
         printf '%s\n' "$granted"
         return 0
     fi
-    if _ulpm_consent_ask "$app_id" "$requested" "$profile"; then
+    if _ulpm_consent_ask "$app_id" "$requested" "$profile" "$provenance"; then
         _ulpm_consent_write "$app_id" "$requested" "$publisher" "$profile" || return 1
         printf '%s\n' "$requested"
         return 0

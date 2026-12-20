@@ -50,6 +50,7 @@ Defaults:
 | `--shared` | Mark the output as a shared runtime (`shared: true`) |
 | `--runtime <id>` | Declare a shared runtime dependency |
 | `--compat <profile>` | Bake an explicit named compatibility profile (`desktop-compat`, `gaming`) into the manifest |
+| `--provenance <json>` | Record conversion provenance (`converter`, `source`, `upstream_sha256`) in the manifest |
 | `--dependency <id>` | Add a dependency; repeatable |
 | `--depends <id[op version]>` | Same as `--dependency` |
 
@@ -135,7 +136,7 @@ Behavior:
 5. Extracts the archives into a staging root.
 6. Creates an `AppRun` that sets `PATH` and `LD_LIBRARY_PATH`.
 7. Removes host-provided core, graphics, audio and display libraries.
-8. Calls `ulpm pack`, which bundles remaining libraries and signs the result.
+8. Calls `ulpm pack` with `--provenance` recording `deb-pack`, the source URL/path and the SHA-256 of the upstream `.deb`, then bundles remaining libraries and signs the result.
 
 Limitations:
 
@@ -154,7 +155,7 @@ ULPM extracts AppImages without executing them:
 2. Runs `unsquashfs -o <offset>`.
 3. Falls back to `unsquashfs` directly, then to execution only when `ULPM_ALLOW_APPIMAGE_EXEC=1`.
 
-The intentional fallback flag exists because executing an AppImage during packaging is a trust decision.
+The intentional fallback flag exists because executing an AppImage during packaging is a trust decision. `ulpm pack` records `provenance` with converter `appimage`, the source path and the AppImage SHA-256.
 
 ### Tar and zip
 
