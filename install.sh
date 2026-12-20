@@ -15,6 +15,13 @@ fi
 
 set -euo pipefail
 
+SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+if [ -n "$SCRIPT_PATH" ] && [ -f "$SCRIPT_PATH" ]; then
+    SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)"
+else
+    SCRIPT_DIR="$PWD"
+fi
+
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
     BOLD='\033[1m'
     RED='\033[0;31m'
@@ -99,7 +106,8 @@ confirm() {
         printf '%b' "$prompt"
         read -r reply < /dev/tty || reply=""
     else
-        [ "$default" = "y" ] && return 0 || return 1
+        warn "No terminal available for confirmation; re-run with -y/--yes to proceed."
+        return 1
     fi
     [ -z "$reply" ] && reply="$default"
     case "$reply" in
@@ -328,7 +336,6 @@ uninstall_ulpm() {
     local targets=(
         "$user_bin/ulpm" "$user_bin/ulrm"
         "/usr/local/bin/ulpm" "/usr/local/bin/ulrm"
-        "/usr/bin/ulpm" "/usr/bin/ulrm"
     )
     if [ -n "$BIN_DIR" ]; then
         case "$BIN_DIR" in
@@ -342,13 +349,9 @@ uninstall_ulpm() {
     local lib_dirs=(
         "$target_home/.local/lib/ulpm"
         "/usr/local/lib/ulpm"
-        "/usr/lib/ulpm"
         "$data_home/ulpm/engine"
         "$data_home/ulpm/lib"
     )
-    if [ -n "${LIB_DIR:-}" ]; then
-        lib_dirs+=("$LIB_DIR")
-    fi
 
     local path
     for path in "${targets[@]}"; do
@@ -664,23 +667,23 @@ mkdir -p "$TMP_DIR/lib"
 FETCHED=()
 
 LOCAL_MAIN=""
-if [ -f "./bin/ulpm" ]; then
-    LOCAL_MAIN="./bin/ulpm"
-elif [ -f "./ulpm" ]; then
-    LOCAL_MAIN="./ulpm"
+if [ -f "$SCRIPT_DIR/bin/ulpm" ]; then
+    LOCAL_MAIN="$SCRIPT_DIR/bin/ulpm"
+elif [ -f "$SCRIPT_DIR/ulpm" ]; then
+    LOCAL_MAIN="$SCRIPT_DIR/ulpm"
 fi
 
 LOCAL_ULRM=""
-if [ -f "./bin/ulrm" ]; then
-    LOCAL_ULRM="./bin/ulrm"
-elif [ -f "./ulrm" ]; then
-    LOCAL_ULRM="./ulrm"
+if [ -f "$SCRIPT_DIR/bin/ulrm" ]; then
+    LOCAL_ULRM="$SCRIPT_DIR/bin/ulrm"
+elif [ -f "$SCRIPT_DIR/ulrm" ]; then
+    LOCAL_ULRM="$SCRIPT_DIR/ulrm"
 fi
 
 LOCAL_TREE=true
 [ -n "$LOCAL_MAIN" ] || LOCAL_TREE=false
 for m in "${MODULES[@]}"; do
-    [ -f "./lib/$m" ] || LOCAL_TREE=false
+    [ -f "$SCRIPT_DIR/lib/$m" ] || LOCAL_TREE=false
 done
 
 if [ "$LOCAL_TREE" = true ]; then
@@ -695,7 +698,7 @@ if [ "$LOCAL_TREE" = true ]; then
     fi
 
     for m in "${MODULES[@]}"; do
-        cp -- "./lib/$m" "$TMP_DIR/lib/$m"
+        cp -- "$SCRIPT_DIR/lib/$m" "$TMP_DIR/lib/$m"
     done
 fi
 

@@ -690,6 +690,80 @@ export ULPM_STATE_HOME="$_TXN10_OLD_STATE" ULPM_CACHE_HOME="$_TXN10_OLD_CACHE" \
     ULPM_DB="$_TXN10_OLD_DB" ULPM_APPS_DIR="$_TXN10_OLD_APPS" \
     XDG_DATA_HOME="$_TXN10_OLD_XDG_DATA" ULPM_CONSENTS_DIR="$_TXN10_OLD_CONSENTS"
 
+# Startup side effects and documented path overrides
+CLI_STATE_HOME="$TEST_TMP/cli-state-home"
+mkdir -p "$CLI_STATE_HOME"
+_cli_no_state() {
+    HOME="$CLI_STATE_HOME" \
+    XDG_CONFIG_HOME="$CLI_STATE_HOME/.config" \
+    XDG_DATA_HOME="$CLI_STATE_HOME/.local/share" \
+    XDG_CACHE_HOME="$CLI_STATE_HOME/.cache" \
+    XDG_STATE_HOME="$CLI_STATE_HOME/.local/state" \
+    bash "$ROOT_DIR/bin/ulpm" "$@"
+}
+VERSION_OUT="$(_cli_no_state --version 2>/dev/null || true)"
+case "$VERSION_OUT" in
+    *"ulpm v"*) pass "ulpm --version reports a version" ;;
+    *) fail "ulpm --version reports a version (got: $VERSION_OUT)" ;;
+esac
+assert_eq "ulpm --version creates no state tree" "" \
+    "$(find "$CLI_STATE_HOME" -mindepth 1 -print -quit 2>/dev/null)"
+_cli_no_state --help >/dev/null 2>&1 || true
+assert_eq "ulpm --help creates no state tree" "" \
+    "$(find "$CLI_STATE_HOME" -mindepth 1 -print -quit 2>/dev/null)"
+
+CUSTOM_CLI="$TEST_TMP/cli-custom"
+mkdir -p "$CUSTOM_CLI/data" "$CUSTOM_CLI/config" "$CUSTOM_CLI/cache" "$CUSTOM_CLI/state"
+printf '%s\n' 'io.lpk.custom|customapp|1.0.0|1700000000|local|fp' > "$CUSTOM_CLI/data/installed.db"
+CUSTOM_LIST="$(
+    env -u ULPM_DB -u ULPM_APPS_DIR \
+    HOME="$CLI_STATE_HOME" \
+    ULPM_DATA_HOME="$CUSTOM_CLI/data" \
+    ULPM_CONFIG_HOME="$CUSTOM_CLI/config" \
+    ULPM_CACHE_HOME="$CUSTOM_CLI/cache" \
+    ULPM_STATE_HOME="$CUSTOM_CLI/state" \
+    bash "$ROOT_DIR/bin/ulpm" list 2>&1
+)"
+case "$CUSTOM_LIST" in
+    *customapp*) pass "ULPM_*_HOME overrides are honoured" ;;
+    *) fail "ULPM_*_HOME overrides are honoured (got: $CUSTOM_LIST)" ;;
+esac
+assert_false "explicit overrides do not populate the XDG default tree" \
+    test -e "$CLI_STATE_HOME/.local/share/ulpm"
+
+UN_HOME="$TEST_TMP/uninstall-home"
+UN_LOG="$TEST_TMP/uninstall-rm.log"
+UN_INJECTED="$TEST_TMP/injected-lib"
+mkdir -p "$UN_HOME" "$UN_INJECTED"
+(
+    # shellcheck disable=SC2030,SC2031
+    export HOME="$UN_HOME" XDG_CONFIG_HOME="$UN_HOME/.config" XDG_DATA_HOME="$UN_HOME/.local/share" \
+        XDG_CACHE_HOME="$UN_HOME/.cache" XDG_STATE_HOME="$UN_HOME/.local/state" \
+        LIB_DIR="$UN_INJECTED" UN_LOG NO_COLOR=1
+    # shellcheck disable=SC2317,SC2329
+    rm() { printf 'RM %s\n' "$*" >> "$UN_LOG"; }
+    export -f rm
+    bash "$ROOT_DIR/install.sh" --uninstall -y > "$TEST_TMP/uninstall-yes.out" 2>&1 || true
+)
+assert_false "uninstall never removes /usr/bin/ulpm" \
+    grep -Fq '/usr/bin/ulpm' "$UN_LOG"
+assert_false "uninstall ignores an inherited LIB_DIR" \
+    grep -Fq "$UN_INJECTED" "$UN_LOG"
+
+: > "$UN_LOG"
+(
+    # shellcheck disable=SC2030,SC2031
+    export HOME="$UN_HOME" XDG_CONFIG_HOME="$UN_HOME/.config" XDG_DATA_HOME="$UN_HOME/.local/share" \
+        XDG_CACHE_HOME="$UN_HOME/.cache" XDG_STATE_HOME="$UN_HOME/.local/state" \
+        UN_LOG NO_COLOR=1
+    # shellcheck disable=SC2317,SC2329
+    rm() { printf 'RM %s\n' "$*" >> "$UN_LOG"; }
+    export -f rm
+    bash "$ROOT_DIR/install.sh" --uninstall > "$TEST_TMP/uninstall-no.out" 2>&1 || true
+)
+assert_true "non-interactive uninstall without -y is refused" \
+    grep -Fq 'Uninstallation cancelled' "$TEST_TMP/uninstall-no.out"
+
 # Cryptography, trailer and publisher fingerprint
 if ! command -v openssl >/dev/null 2>&1; then
     fail "openssl is required for crypto tests"
@@ -919,6 +993,7 @@ if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&
             export ULPM_CACHE_HOME="$TXN_DIR/cache"
             export ULPM_DATA_HOME="$TXN_DIR/data"
             export ULPM_STATE_HOME="$TXN_DIR/state"
+            # shellcheck disable=SC2031
             export XDG_DATA_HOME="$TXN_DIR/data"
             export TXN_CACHE TXN_PKGS TXN_LOG TXN_HASH
             # shellcheck disable=SC2317,SC2329
@@ -1034,6 +1109,7 @@ EOF
 
         ID_A_LOG="$E2E_DIR/bwrap-identity-owner.args"
         _run_fake_sandbox "$ID_A_LOG" "$ID_A" --no-gui || true
+        # shellcheck disable=SC2031
         assert_true "e2e direct-run with matching publisher uses app data" \
             grep -Fq -- "$HOME/.var/app/io.lpk.identity-e2e/home" "$ID_A_LOG"
 
@@ -1043,6 +1119,7 @@ EOF
         XDG_RUNTIME_DIR="$EPH_RUNTIME" _run_fake_sandbox "$ID_C_LOG" "$ID_C" --no-gui || true
         assert_true "e2e uninstalled app_id uses ephemeral data" \
             grep -Fq -- "ulpm-ephemeral-io.lpk.ephemeral-e2e" "$ID_C_LOG"
+        # shellcheck disable=SC2031
         assert_false "e2e ephemeral data is not the installed app directory" \
             grep -Fq -- "$HOME/.var/app/io.lpk.ephemeral-e2e" "$ID_C_LOG"
         assert_eq "e2e ephemeral data is cleaned up after run" "" \
@@ -1175,7 +1252,7 @@ PY
             skip "D-Bus integration (python3 unavailable to create a test socket)"
         fi
 
-        if PROOT_TMP_DIR="$E2E_DIR" bash "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P1" \
+        if PROOT_TMP_DIR="$E2E_DIR" bash "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P2" \
             > "$E2E_DIR/failclosed.out" 2>&1; then
             fail "e2e refuse unsandboxed execution"
         else
@@ -1187,7 +1264,7 @@ PY
             fail "e2e print fail-closed diagnostic"
         fi
 
-        if PROOT_TMP_DIR="$E2E_DIR" ULPM_UNSAFE_NO_SANDBOX=1 bash "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P1" \
+        if PROOT_TMP_DIR="$E2E_DIR" ULPM_UNSAFE_NO_SANDBOX=1 bash "$ROOT_DIR/bin/ulpm" run --no-gui "$E2E_P2" \
             > "$E2E_DIR/unsafe.out" 2>&1; then
             pass "e2e honor explicit unsafe override"
         else

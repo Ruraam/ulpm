@@ -92,25 +92,36 @@ _path_add "$ULPM_BIN_DIR"
 _path_add "$HOME/.local/bin"
 export PATH
 
-# Standard XDG paths; rootless by design.
-export ULPM_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/ulpm"
-export ULPM_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}/ulpm"
-export ULPM_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}/ulpm"
-export ULPM_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}/ulpm"
-export ULPM_APPS_DIR="$ULPM_DATA_HOME/apps"
-export ULPM_RUNTIMES_DIR="$ULPM_DATA_HOME/runtimes"
-export ULPM_KEYS_DIR="$ULPM_CONFIG_HOME/keys"
-export ULPM_OVERRIDES_DIR="$ULPM_CONFIG_HOME/overrides"
-export ULPM_CONSENTS_DIR="$ULPM_CONFIG_HOME/consents"
-export ULPM_DB="$ULPM_DATA_HOME/installed.db"
-export ULPM_LOCK_FILE="$ULPM_DATA_HOME/installed.db.lock"
-export ULPM_LOCK="$ULPM_LOCK_FILE"
+# Standard XDG paths; rootless by design. Explicit ULPM_*_HOME overrides win.
+export ULPM_DATA_HOME="${ULPM_DATA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/ulpm}"
+export ULPM_CONFIG_HOME="${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}"
+export ULPM_CACHE_HOME="${ULPM_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/ulpm}"
+export ULPM_STATE_HOME="${ULPM_STATE_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/ulpm}"
+export ULPM_APPS_DIR="${ULPM_APPS_DIR:-$ULPM_DATA_HOME/apps}"
+export ULPM_RUNTIMES_DIR="${ULPM_RUNTIMES_DIR:-$ULPM_DATA_HOME/runtimes}"
+export ULPM_KEYS_DIR="${ULPM_KEYS_DIR:-$ULPM_CONFIG_HOME/keys}"
+export ULPM_OVERRIDES_DIR="${ULPM_OVERRIDES_DIR:-$ULPM_CONFIG_HOME/overrides}"
+export ULPM_CONSENTS_DIR="${ULPM_CONSENTS_DIR:-$ULPM_CONFIG_HOME/consents}"
+export ULPM_DB="${ULPM_DB:-$ULPM_DATA_HOME/installed.db}"
+export ULPM_LOCK_FILE="${ULPM_LOCK_FILE:-$ULPM_DATA_HOME/installed.db.lock}"
+export ULPM_LOCK="${ULPM_LOCK:-$ULPM_LOCK_FILE}"
+
+# Help, version and read-only commands must not create state.
+_no_state_init=0
+case "${1:-}" in
+    -v|--version|version|-h|--help|help|completion|\
+    list|-l|info|history|permissions|perms|deps|doctor)
+        _no_state_init=1
+        ;;
+esac
 
 # Atomic directory creation with strict privacy on keychains and WAL.
-mkdir -p -- "$ULPM_DATA_HOME" "$ULPM_CONFIG_HOME" "$ULPM_CACHE_HOME" "$ULPM_STATE_HOME/wal" \
-    "$ULPM_APPS_DIR" "$ULPM_RUNTIMES_DIR" "$ULPM_OVERRIDES_DIR" \
-    || _die 'Unable to create ULPM directories.'
-( umask 077 && mkdir -p -- "$ULPM_KEYS_DIR" ) || _die 'Unable to create secure keys directory.'
+if (( _no_state_init == 0 )); then
+    mkdir -p -- "$ULPM_DATA_HOME" "$ULPM_CONFIG_HOME" "$ULPM_CACHE_HOME" "$ULPM_STATE_HOME/wal" \
+        "$ULPM_APPS_DIR" "$ULPM_RUNTIMES_DIR" "$ULPM_OVERRIDES_DIR" \
+        || _die 'Unable to create ULPM directories.'
+    ( umask 077 && mkdir -p -- "$ULPM_KEYS_DIR" ) || _die 'Unable to create secure keys directory.'
+fi
 
 # Load modules in strict dependency order.
 for mod in utils crypto permissions sandbox pack deb run stream manage repo deps transaction; do
@@ -125,7 +136,7 @@ done
 unset mod module _candidate _ulpm_lib_candidates
 
 # Initialize runtime environment if declared.
-if declare -F init_environment >/dev/null 2>&1; then
+if (( _no_state_init == 0 )) && declare -F init_environment >/dev/null 2>&1; then
     init_environment
 fi
 
@@ -143,7 +154,10 @@ _auto_integrate() {
         fi
     fi
 }
-_auto_integrate "${1:-}"
+# Only a packaging/install action may create desktop integration implicitly.
+case "${1:-}" in
+    install|-i|add|-a) _auto_integrate "${1:-}" ;;
+esac
 unset -f _auto_integrate
 
 show_help() {

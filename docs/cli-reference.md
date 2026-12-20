@@ -6,6 +6,7 @@ ulpm <command> [options] [arguments]
 
 - `ulpm --help` prints the built-in summary.
 - `ulpm --version` prints the engine and LPK format versions.
+- Neither creates ULPM state directories, and read-only commands such as `list`, `info`, `history` and `permissions` do not initialize the state tree.
 - `ulpm <file>.lpk` is shorthand for `ulpm run <file>.lpk`.
 - Aliases are listed with each command.
 
@@ -433,7 +434,7 @@ Prints a Bash completion script. The installer normally installs it automaticall
 | `ULPM_ALLOW_UNSIGNED` | With strict signatures off, `1` allows unsigned packages |
 | `ULPM_ALLOW_KEY_ROTATION` | `1` acknowledges an expected publisher key change |
 | `ULPM_UNSAFE_NO_SANDBOX` | `1` allows execution without Bubblewrap (dangerous) |
-| `ULPM_DATA_HOME`, `ULPM_CONFIG_HOME`, `ULPM_CACHE_HOME`, `ULPM_STATE_HOME` | Override XDG roots |
+| `ULPM_DATA_HOME`, `ULPM_CONFIG_HOME`, `ULPM_CACHE_HOME`, `ULPM_STATE_HOME` | Override XDG roots; explicit values take precedence over XDG defaults |
 | `ULPM_NO_SCAN` | `1` skips ELF library bundling during `pack` |
 | `ULPM_ZSTD_LEVEL` | mksquashfs zstd level, `1`-`22` (default `15`) |
 | `GITHUB_TOKEN` | GitHub API token (overrides the saved token) |

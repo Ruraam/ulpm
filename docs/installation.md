@@ -79,6 +79,10 @@ Examples:
 ULPM_REF=v6.0.0 ./install.sh --user
 ```
 
+When `install.sh` lives in a full ULPM source tree, it installs that tree's files regardless of the current working directory. Otherwise it downloads `$ULPM_REF`.
+
+A non-interactive install requires `-y` for system changes; without a terminal the installer no longer assumes yes.
+
 ### Manual installation
 
 From a checkout:
@@ -185,7 +189,7 @@ ULPM_REF=v6.0.0 ./install.sh --user
 ./install.sh --uninstall
 ```
 
-The uninstaller removes the binary, modules, completion, MIME/desktop entries and ULPM data for the selected scope. It can back up your configuration and keys first. Application persistent data under `~/.var/app/<app_id>` is not removed automatically.
+The uninstaller removes the binary, modules, completion, MIME/desktop entries and ULPM data for the selected scope. It only removes paths it manages: it does not delete `/usr/bin/ulpm` (which may belong to an APT package), and it ignores inherited `LIB_DIR`-style environment paths. It can back up your configuration and keys first. Application persistent data under `~/.var/app/<app_id>` is not removed automatically.
 
 To remove individual applications and their sandbox data:
 

@@ -260,7 +260,7 @@ cmd_permissions() {
         return 0
     fi
 
-    local override_file="${ULPM_OVERRIDES_DIR:-${ULPM_CONFIG_HOME:-$HOME/.config}/ulpm/overrides}/${app_id}.json"
+    local override_file="${ULPM_OVERRIDES_DIR:-${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}/overrides}/${app_id}.json"
     local eff_json="$manifest_raw"
     if [[ -f "$override_file" && ! -L "$override_file" ]]; then
         eff_json="$(jq -s '.[0] * .[1]' <(printf '%s' "$manifest_raw") "$override_file" 2>/dev/null || printf '%s' "$manifest_raw")"
@@ -792,7 +792,7 @@ cmd_install() {
     # Permission consent: interactive installs ask now; non-interactive
     # installs defer to the first run (or --accept-permissions).
     local eff_json="$manifest_raw" requested_json="" profile_name="" consent_ready=0
-    local override_file="${ULPM_OVERRIDES_DIR:-${ULPM_CONFIG_HOME:-$HOME/.config}/ulpm/overrides}/${app_id}.json"
+    local override_file="${ULPM_OVERRIDES_DIR:-${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}/overrides}/${app_id}.json"
     if [[ -f "$override_file" && ! -L "$override_file" ]]; then
         eff_json="$(jq -s '.[0] * .[1]' <(printf '%s' "$manifest_raw") "$override_file" 2>/dev/null || printf '%s' "$manifest_raw")"
     fi
