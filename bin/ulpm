@@ -113,7 +113,7 @@ mkdir -p -- "$ULPM_DATA_HOME" "$ULPM_CONFIG_HOME" "$ULPM_CACHE_HOME" "$ULPM_STAT
 ( umask 077 && mkdir -p -- "$ULPM_KEYS_DIR" ) || _die 'Unable to create secure keys directory.'
 
 # Load modules in strict dependency order.
-for mod in utils crypto permissions sandbox pack deb run stream manage repo deps transaction; do
+for mod in utils crypto permissions manifest sandbox pack deb run stream manage repo deps transaction; do
     module="$ULPM_LIB_DIR/$mod.sh"
     if [[ ! -f "$module" && -f "$ULPM_LIB_DIR/${mod}" ]]; then
         module="$ULPM_LIB_DIR/${mod}"

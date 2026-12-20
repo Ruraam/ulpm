@@ -33,6 +33,8 @@ source "$ULPM_LIB_DIR/utils.sh"
 source "$ULPM_LIB_DIR/crypto.sh"
 # shellcheck source=lib/permissions.sh
 source "$ULPM_LIB_DIR/permissions.sh"
+# shellcheck source=lib/manifest.sh
+source "$ULPM_LIB_DIR/manifest.sh"
 # shellcheck source=lib/sandbox.sh
 source "$ULPM_LIB_DIR/sandbox.sh"
 # shellcheck source=lib/manage.sh
@@ -357,6 +359,50 @@ assert_eq "pack desktop-compat enables what it names" "true" \
 assert_false "pack desktop-compat is not the silent default" \
     bash -c "[[ '$(jq -S -c . <<< "$(_ulpm_pack_permissions)")' == '$(jq -S -c . <<< "$(_ulpm_pack_permissions desktop-compat)")' ]]"
 
+# Authoritative manifest validation
+VALID_MANIFEST='{"format_version":5,"id":"io.lpk.valid","name":"valid","version":"1.2.3","arch":"arm64","exec":"bin/main","type":"app","dependencies":["io.lpk.sdk>=2.0.0",{"id":"io.lpk.runtime","version":"<=3.1"}],"runtime":"org.example.runtime","runtime_abi":"glibc-2.39","shared":false,"permissions":{"network":true},"compat_profile":"desktop-compat","description":"demo","chromium":false,"launch":{"mode":"auto","session_cmd":["--foo","bar"]}}'
+assert_eq "valid manifest is returned unchanged" "$VALID_MANIFEST" "$(manifest_validate_json "$VALID_MANIFEST" 2>/dev/null)"
+assert_true "empty manifest object is structurally valid" manifest_validate_json '{}'
+assert_false "reject unknown top-level manifest field" \
+    manifest_validate_json '{"id":"io.lpk.x","unexpected":true}'
+assert_false "reject unknown permission field" \
+    manifest_validate_json '{"permissions":{"telepathy":true}}'
+assert_false "reject unknown nested permission field" \
+    manifest_validate_json '{"permissions":{"filesystem":{"secret":"/tmp"}}}'
+assert_false "reject unknown custom bind field" \
+    manifest_validate_json '{"permissions":{"filesystem":{"custom":[{"path":"/tmp/x","mode":"read","extra":1}]}}}'
+assert_false "reject invalid format_version" manifest_validate_json '{"format_version":99}'
+assert_false "reject non-integer format_version" manifest_validate_json '{"format_version":1.5}'
+assert_false "reject unknown architecture" manifest_validate_json '{"arch":"toaster"}'
+assert_true "accept a documented architecture alias" manifest_validate_json '{"arch":"noarch"}'
+assert_false "reject absolute exec for an app" manifest_validate_json '{"type":"app","exec":"/usr/bin/demo"}'
+assert_true "accept absolute exec for a rootfs" manifest_validate_json '{"type":"rootfs","exec":"/usr/bin/demo"}'
+assert_false "reject exec traversal" manifest_validate_json '{"exec":"bin/../etc/passwd"}'
+assert_false "reject malformed dependency string" manifest_validate_json '{"dependencies":["io.lpk.x>="]}'
+assert_true "accept constrained dependency string" manifest_validate_json '{"dependencies":["io.lpk.x>=1.0.0"]}'
+assert_false "reject unknown dependency object field" \
+    manifest_validate_json '{"dependencies":[{"id":"io.lpk.x","version":">=1","repo":"other"}]}'
+assert_false "reject runtime path traversal" manifest_validate_json '{"runtime":"../host"}'
+assert_false "reject unknown compat profile" manifest_validate_json '{"compat_profile":"everything"}'
+assert_false "reject unknown launch field" manifest_validate_json '{"launch":{"mode":"auto","shell":"/bin/sh"}}'
+assert_false "reject type/kind disagreement" manifest_validate_json '{"type":"app","kind":"rootfs"}'
+assert_false "reject invalid launch mode" manifest_validate_json '{"launch":{"mode":"surprise"}}'
+assert_false "reject non-boolean permission" manifest_validate_json '{"permissions":{"network":"yes"}}'
+
+if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&1; then
+    BAD_MANIFEST_STAGE="$TEST_TMP/bad-manifest-stage"
+    BAD_MANIFEST_PKG="$TEST_TMP/bad-manifest.lpk"
+    mkdir -p "$BAD_MANIFEST_STAGE/meta" "$BAD_MANIFEST_STAGE/bin"
+    printf '#!/bin/sh\nexit 0\n' > "$BAD_MANIFEST_STAGE/bin/demo"
+    chmod 755 "$BAD_MANIFEST_STAGE/bin/demo"
+    printf '{"id":"io.lpk.bad","name":"bad","unexpected":true}\n' > "$BAD_MANIFEST_STAGE/meta/manifest.json"
+    mksquashfs "$BAD_MANIFEST_STAGE" "$BAD_MANIFEST_PKG" -noappend -quiet >/dev/null 2>&1
+    assert_false "inspect rejects an unknown manifest field" cmd_inspect "$BAD_MANIFEST_PKG"
+else
+    skip "manifest enforcement in inspect (squashfs-tools not installed)"
+fi
+
+
 assert_eq "normalize custom ro mode to read" "read" \
     "$(jq -r '.filesystem.custom[0].mode' <<< "$(_ulpm_permissions_normalize '{"permissions":{"filesystem":{"custom":[{"path":"/tmp/ulpm-bind","mode":"ro"}]}}}')")"
 assert_false "reject unknown custom bind mode" \
@@ -661,7 +707,7 @@ _commit_crash_test() (
     read_package_manifest() {
         local id
         id="$(cat -- "$1")"
-        jq -n --arg id "$id" '{id:$id,version:"1.0.0"}'
+        jq -n --arg id "$id" '{id:$id,name:$id,version:"1.0.0",arch:"all"}'
     }
     cmd_install() {
         local id
@@ -931,7 +977,7 @@ if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&
             }
             _repo_fetch() { cp -- "${1#file://}" "$2"; }
             check_package_signature() { return 0; }
-            read_package_manifest() { printf '{"id":"lib9","version":"1.0.0"}\n'; }
+            read_package_manifest() { printf '{"id":"lib9","name":"lib9","version":"1.0.0","arch":"all"}\n'; }
             cmd_install() { cat -- "$1" >> "$TXN_LOG"; }
             cmd_repo() { return 0; }
             ULPM_SKIP_REPO_REFRESH=1 cmd_transaction install app9 >/dev/null 2>&1
