@@ -20,10 +20,10 @@ The index also carries:
 - `generated`: mandatory creation timestamp.
 - `sequence`: monotone generation number, incremented by `ulpm repo index`.
 - `expires` (optional): explicit expiry timestamp. Without it, indexes older than `ULPM_INDEX_MAX_AGE_DAYS` (default 30) are refused.
-- `base_url` (optional): signed download base. Otherwise ULPM uses the repository URL pinned in local configuration, never an unsigned cache file.
+- `base_url` (optional): signed download base. It is validated against the repository's transport policy on every read (including cached indexes): HTTPS for remote repositories unless HTTP was explicitly opted into, and never a remote URL for a local repository. Otherwise ULPM uses the repository URL pinned in local configuration, never an unsigned cache file.
 - `revocations`: signed key fingerprints and package versions to refuse.
 
-A valid signature is not enough: an old signed index is rejected by the sequence check, and an expired index is refused by default.
+A valid signature is not enough: an old signed index is rejected by the sequence check, and an expired index is refused by default. `generated` and `expires` must be strict absolute UTC timestamps (`YYYY-MM-DDTHH:MM:SSZ`); relative expressions are rejected. The validity window is capped by `ULPM_INDEX_MAX_VALIDITY_DAYS` (default 366, hard maximum 3650).
 
 ## Create a repository
 
