@@ -537,6 +537,158 @@ assert_eq "repo remove revokes the trusted key copy" "0" "$(_count_trusted_fp "$
 export ULPM_CONFIG_HOME="$_TXN12_OLD_CONFIG"
 export ULPM_CACHE_HOME="$_TXN12_OLD_CACHE"
 export ULPM_CONSENTS_DIR="$_TXN12_OLD_CONSENTS"
+# Transaction recovery durability (#10)
+_TXN10_OLD_STATE="${ULPM_STATE_HOME:-}"; _TXN10_OLD_CACHE="${ULPM_CACHE_HOME:-}"
+_TXN10_OLD_CONFIG="${ULPM_CONFIG_HOME:-}"; _TXN10_OLD_DATA="${ULPM_DATA_HOME:-}"
+_TXN10_OLD_DB="${ULPM_DB:-}"; _TXN10_OLD_APPS="${ULPM_APPS_DIR:-}"
+_TXN10_OLD_XDG_DATA="${XDG_DATA_HOME:-}"; _TXN10_OLD_CONSENTS="${ULPM_CONSENTS_DIR:-}"
+
+TXN10_ROOT="$TEST_TMP/txn10"
+export ULPM_STATE_HOME="$TXN10_ROOT/state"
+export ULPM_CACHE_HOME="$TXN10_ROOT/cache"
+export ULPM_CONFIG_HOME="$TXN10_ROOT/config"
+export ULPM_DATA_HOME="$TXN10_ROOT/data"
+export ULPM_DB="$TXN10_ROOT/data/installed.db"
+export ULPM_APPS_DIR="$TXN10_ROOT/apps"
+export ULPM_CONSENTS_DIR="$ULPM_CONFIG_HOME/consents"
+export XDG_DATA_HOME="$TXN10_ROOT/xdgdata"
+mkdir -p "$ULPM_STATE_HOME/wal" "$ULPM_CACHE_HOME/transactions" "$ULPM_CONFIG_HOME" \
+    "$ULPM_DATA_HOME/history" "$ULPM_APPS_DIR" "$XDG_DATA_HOME"
+
+_make_txn10_snapshot() {
+    local snap="$1" id="$2" name="$3" app_existed="$4" db_existed="$5" hist_existed="$6"
+    rm -rf -- "$snap"
+    mkdir -p "$snap/apps" "$snap/icons" "$snap/icons_512" "$snap/desktop" "$snap/consents"
+    if [[ "$app_existed" == 1 ]]; then
+        mkdir -p "$snap/apps/$name"
+        printf 'old-app\n' > "$snap/apps/$name/content"
+    fi
+    if [[ "$db_existed" == true ]]; then
+        printf 'old-db\n' > "$snap/installed.db"
+    fi
+    if [[ "$hist_existed" == true ]]; then
+        mkdir -p "$snap/history"
+        printf 'old-history\n' > "$snap/history/old.lpk"
+    fi
+    jq -n --arg id "$id" --arg name "$name" --argjson app "$app_existed" \
+        --argjson db "$db_existed" --argjson hist "$hist_existed" \
+        '{format:1,txn_id:"test",created:1,db_existed:$db,history_existed:$hist,
+          items:[{id:$id,name:$name,existed:$app}]}' > "$snap/meta.json"
+}
+
+TXN10_SNAP="$ULPM_CACHE_HOME/transactions/oldtxn/snap"
+TXN10_WAL="$ULPM_STATE_HOME/wal/oldtxn.wal"
+_make_txn10_snapshot "$TXN10_SNAP" io.lpk.old oldapp 1 true true
+mkdir -p "$ULPM_APPS_DIR/oldapp" "$ULPM_DATA_HOME/history"
+printf 'new-app\n' > "$ULPM_APPS_DIR/oldapp/content"
+printf 'new-db\n' > "$ULPM_DB"
+printf 'new-history\n' > "$ULPM_DATA_HOME/history/new.lpk"
+printf '%s\n' "$TXN10_SNAP" > "$TXN10_WAL"
+assert_true "recover a snapshot from the old cache location" cmd_transaction_recover
+assert_eq "recovery restores the historical app content" "old-app" "$(cat "$ULPM_APPS_DIR/oldapp/content")"
+assert_eq "recovery restores the complete history" "old-history" "$(cat "$ULPM_DATA_HOME/history/old.lpk")"
+assert_false "recovery removes history created during the transaction" test -e "$ULPM_DATA_HOME/history/new.lpk"
+assert_false "verified recovery removes the journal" test -e "$TXN10_WAL"
+assert_false "verified recovery removes the snapshot" test -e "$TXN10_SNAP"
+
+TXN10_SNAP="$ULPM_CACHE_HOME/transactions/cleaned/snap"
+TXN10_WAL="$ULPM_STATE_HOME/wal/cleaned.wal"
+rm -rf "$TXN10_SNAP"
+printf '%s\n' "$TXN10_SNAP" > "$TXN10_WAL"
+TXN10_RC=0; cmd_transaction_recover >/dev/null 2>&1 || TXN10_RC=$?
+assert_eq "missing snapshot is a loud failure" "1" "$TXN10_RC"
+assert_true "missing snapshot keeps the journal" test -e "$TXN10_WAL"
+
+TXN10_SNAP="$ULPM_STATE_HOME/transactions/corrupt/snap"
+TXN10_WAL="$ULPM_STATE_HOME/wal/corrupt.wal"
+_make_txn10_snapshot "$TXN10_SNAP" io.lpk.corrupt corruptapp 1 true false
+printf '%s\n' '{"format":1,"db_existed":false,"history_existed":false,"items":[]}' > "$TXN10_SNAP/meta.json"
+printf '%s\n' "$TXN10_SNAP" > "$TXN10_WAL"
+TXN10_RC=0; cmd_transaction_recover >/dev/null 2>&1 || TXN10_RC=$?
+assert_eq "corrupted metadata is a loud failure" "1" "$TXN10_RC"
+assert_true "corrupted metadata keeps the journal" test -e "$TXN10_WAL"
+assert_true "corrupted metadata keeps the snapshot" test -d "$TXN10_SNAP"
+
+TXN10_SNAP="$ULPM_STATE_HOME/transactions/absent-db/snap"
+_make_txn10_snapshot "$TXN10_SNAP" io.lpk.absentdb absentdb 0 false false
+mkdir -p "$ULPM_APPS_DIR/absentdb"
+printf 'created-during-txn\n' > "$ULPM_DB"
+assert_true "rollback succeeds when the database was initially absent" \
+    _txn_rollback "$TXN10_SNAP" "$ULPM_APPS_DIR" "$ULPM_DB" "$ULPM_DATA_HOME/history" "$XDG_DATA_HOME"
+assert_false "rollback removes a database that did not exist before" test -e "$ULPM_DB"
+assert_false "rollback removes an app directory that did not exist before" test -e "$ULPM_APPS_DIR/absentdb"
+
+TXN10_SNAP="$ULPM_STATE_HOME/transactions/resume/snap"
+_make_txn10_snapshot "$TXN10_SNAP" io.lpk.resume resumeapp 1 true false
+mkdir -p "$ULPM_APPS_DIR/resumeapp"
+printf 'partial\n' > "$ULPM_APPS_DIR/resumeapp/content"
+TXN10_RC=0
+( cp() { return 1; }; _txn_rollback "$TXN10_SNAP" "$ULPM_APPS_DIR" "$ULPM_DB" "$ULPM_DATA_HOME/history" "$XDG_DATA_HOME" ) >/dev/null 2>&1 || TXN10_RC=$?
+assert_eq "interrupted rollback is not reported as success" "1" "$TXN10_RC"
+assert_true "interrupted rollback keeps the snapshot" test -d "$TXN10_SNAP"
+assert_true "a later recovery resumes and succeeds" \
+    _txn_rollback "$TXN10_SNAP" "$ULPM_APPS_DIR" "$ULPM_DB" "$ULPM_DATA_HOME/history" "$XDG_DATA_HOME"
+assert_eq "resumed rollback restores content" "old-app" "$(cat "$ULPM_APPS_DIR/resumeapp/content")"
+
+_commit_crash_test() (
+    local root="$TXN10_ROOT/commit"
+    rm -rf -- "$root"
+    mkdir -p "$root/cache/repos/r" "$root/apps" "$root/state/wal" "$root/data" "$root/pkgs" "$root/config"
+    # shellcheck disable=SC2030
+    export ULPM_DB="$root/installed.db" ULPM_APPS_DIR="$root/apps" ULPM_LOCK="$root/lock" \
+        ULPM_CACHE_HOME="$root/cache" ULPM_DATA_HOME="$root/data" \
+        ULPM_STATE_HOME="$root/state" ULPM_CONFIG_HOME="$root/config" \
+        XDG_DATA_HOME="$root/data" XDG_CONFIG_HOME="$root/config"
+    printf 'file://%s\n' "$root/pkgs" > "$root/cache/repos/r/base-url"
+    printf 'one\n' > "$root/pkgs/one.lpk"
+    printf 'two\n' > "$root/pkgs/two.lpk"
+    local h1 h2
+    h1="$(sha256sum "$root/pkgs/one.lpk" | awk '{print $1}')"
+    h2="$(sha256sum "$root/pkgs/two.lpk" | awk '{print $1}')"
+
+    # shellcheck disable=SC2317,SC2329
+    _repo_cache() { printf '%s/%s\n' "$root/cache/repos" "$1"; }
+    # shellcheck disable=SC2329
+    _repo_base_url_for() { printf 'file://%s\n' "$root/pkgs"; }
+    _deps_resolve_plan() {
+        printf '{"id":"one","name":"one","version":"1.0.0","arch":"all","repo":"r","file":"one.lpk","sha256":"%s","constraint":"*"}\n' "$h1"
+        printf '{"id":"two","name":"two","version":"1.0.0","arch":"all","repo":"r","file":"two.lpk","sha256":"%s","constraint":"*"}\n' "$h2"
+    }
+    _repo_fetch() { cp -- "${1#file://}" "$2"; }
+    check_package_signature() { return 0; }
+    check_dependencies() { return 0; }
+    refresh_desktop_environment() { return 0; }
+    read_package_manifest() {
+        local id
+        id="$(cat -- "$1")"
+        jq -n --arg id "$id" '{id:$id,version:"1.0.0"}'
+    }
+    cmd_install() {
+        local id
+        id="$(cat -- "$1")"
+        printf '%s\n' "$id" >> "$root/commit.log"
+        mkdir -p "$ULPM_APPS_DIR/$id"
+        printf '%s\n' "$id" > "$ULPM_APPS_DIR/$id/marker"
+        printf '%s|%s|1.0.0|1|local|fp\n' "$id" "$id" >> "$ULPM_DB"
+        [[ "$id" == "two" ]] && return 1
+        return 0
+    }
+    cmd_repo() { return 0; }
+
+    ULPM_SKIP_REPO_REFRESH=1 cmd_transaction install app >/dev/null 2>&1 && return 1
+    [[ "$(tr '\n' ' ' < "$root/commit.log" 2>/dev/null)" == "one two " ]] || return 1
+    [[ ! -e "$ULPM_DB" ]] || return 1
+    [[ ! -e "$ULPM_APPS_DIR/one" ]] || return 1
+    compgen -G "$ULPM_STATE_HOME/wal/*.wal" >/dev/null && return 1
+    return 0
+)
+assert_true "commit crash rolls back completely (initially absent database)" _commit_crash_test
+
+# shellcheck disable=SC2031
+export ULPM_STATE_HOME="$_TXN10_OLD_STATE" ULPM_CACHE_HOME="$_TXN10_OLD_CACHE" \
+    ULPM_CONFIG_HOME="$_TXN10_OLD_CONFIG" ULPM_DATA_HOME="$_TXN10_OLD_DATA" \
+    ULPM_DB="$_TXN10_OLD_DB" ULPM_APPS_DIR="$_TXN10_OLD_APPS" \
+    XDG_DATA_HOME="$_TXN10_OLD_XDG_DATA" ULPM_CONSENTS_DIR="$_TXN10_OLD_CONSENTS"
 
 # Cryptography, trailer and publisher fingerprint
 if ! command -v openssl >/dev/null 2>&1; then

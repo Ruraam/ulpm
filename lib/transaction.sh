@@ -14,80 +14,214 @@ _txn_wal_dir() {
 }
 
 
-_txn_restore_file() {
-    local saved="$1" target="$2"
-    if [[ -e "$saved" ]]; then
-        mkdir -p -- "$(dirname -- "$target")" || return 1
-        cp -a -- "$saved" "$target.restore.$$" || return 1
-        sync_file "$target.restore.$$" 2>/dev/null || true
-        mv -f -- "$target.restore.$$" "$target" || {
-            rm -f -- "$target.restore.$$"
+_txn_state_root() {
+    local base="${ULPM_STATE_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/ulpm}"
+    printf '%s/transactions\n' "$base"
+}
+
+# New snapshots live in durable state; old cache snapshots remain recoverable.
+_txn_snapshot_allowed() {
+    local path="${1:-}" real allowed
+    [[ -n "$path" ]] || return 1
+    real="$(readlink -m -- "$path" 2>/dev/null)" || return 1
+    for allowed in "$(_txn_state_root)" "${ULPM_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/ulpm}/transactions"; do
+        [[ -n "$allowed" && "$real" == "$allowed"/* ]] && return 0
+    done
+    return 1
+}
+
+_txn_validate_meta() {
+    local snap="${1:-}" meta id name existed db_existed history_existed
+    [[ -n "$snap" && -d "$snap" && ! -L "$snap" ]] || {
+        error "Transaction snapshot is missing: ${snap:-<empty>}"
+        return 1
+    }
+    meta="$snap/meta.json"
+    [[ -f "$meta" && ! -L "$meta" ]] || {
+        error "Transaction metadata is missing or symlinked: $meta"
+        return 1
+    }
+    jq -e '
+        type == "object"
+        and .format == 1
+        and (.db_existed | type) == "boolean"
+        and (.history_existed | type) == "boolean"
+        and (.items | type) == "array"
+        and (.items | length) > 0
+        and all(.items[]; (.id | type) == "string" and (.name | type) == "string"
+            and (.existed == 0 or .existed == 1))
+    ' "$meta" >/dev/null 2>&1 || {
+        error "Corrupted transaction metadata: $meta"
+        return 1
+    }
+    db_existed="$(jq -r '.db_existed' "$meta")"
+    history_existed="$(jq -r '.history_existed' "$meta")"
+    while IFS=$'\t' read -r id name existed; do
+        is_safe_app_id "$id" || { error "Unsafe app id in transaction metadata: $id"; return 1; }
+        is_safe_app_name "$name" || { error "Unsafe app name in transaction metadata: $name"; return 1; }
+        if [[ "$existed" == 1 ]]; then
+            [[ -d "$snap/apps/$name" && ! -L "$snap/apps/$name" ]] || {
+                error "Snapshot is missing the saved directory for '$name'."
+                return 1
+            }
+        fi
+    done < <(jq -r '.items[] | [.id, .name, (.existed | tostring)] | @tsv' "$meta")
+    if [[ "$db_existed" == true ]]; then
+        [[ -f "$snap/installed.db" && ! -L "$snap/installed.db" ]] || {
+            error "Snapshot metadata says installed.db existed, but it is missing."
             return 1
         }
-        sync_dir "$(dirname -- "$target")" 2>/dev/null || true
-    else
-        rm -f -- "$target" 2>/dev/null || true
     fi
+    if [[ "$history_existed" == true ]]; then
+        [[ -d "$snap/history" && ! -L "$snap/history" ]] || {
+            error "Snapshot metadata says history existed, but it is missing."
+            return 1
+        }
+    fi
+    return 0
+}
+
+_txn_restore_file() {
+    local saved="$1" target="$2" tmp parent
+    parent="$(dirname -- "$target")"
+    mkdir -p -- "$parent" || return 1
+    if [[ -e "$saved" ]]; then
+        [[ -f "$saved" && ! -L "$saved" ]] || return 1
+        tmp="$target.restore.$$"
+        rm -f -- "$tmp" || return 1
+        cp -a -- "$saved" "$tmp" || return 1
+        if ! sync_file "$tmp"; then
+            rm -f -- "$tmp"
+            return 1
+        fi
+        rm -f -- "$target" || { rm -f -- "$tmp"; return 1; }
+        mv -f -- "$tmp" "$target" || return 1
+        sync_dir "$parent" || return 1
+    else
+        rm -f -- "$target" || return 1
+        sync_dir "$parent" || return 1
+    fi
+}
+
+_txn_restore_tree() {
+    local saved="$1" target="$2" existed="$3" parent tmp
+    parent="$(dirname -- "$target")"
+    mkdir -p -- "$parent" || return 1
+    if [[ "$existed" == 1 ]]; then
+        [[ -d "$saved" && ! -L "$saved" ]] || return 1
+        tmp="$target.restore.$$"
+        rm -rf -- "$tmp" || return 1
+        cp -a -- "$saved" "$tmp" || return 1
+        sync_dir "$parent" || { rm -rf -- "$tmp"; return 1; }
+        rm -rf -- "$target" || return 1
+        mv -f -- "$tmp" "$target" || return 1
+        sync_dir "$parent" || return 1
+    else
+        rm -rf -- "$target" || return 1
+        sync_dir "$parent" || return 1
+    fi
+}
+
+_txn_verify_file() {
+    local saved="$1" target="$2"
+    if [[ -e "$saved" ]]; then
+        [[ -f "$target" && ! -L "$target" ]] && cmp -s -- "$saved" "$target"
+    else
+        [[ ! -e "$target" && ! -L "$target" ]]
+    fi
+}
+
+_txn_verify_tree() {
+    local saved="$1" target="$2" existed="$3"
+    if [[ "$existed" == 1 ]]; then
+        [[ -d "$target" && ! -L "$target" ]] || return 1
+        diff -rq --no-dereference -- "$saved" "$target" >/dev/null 2>&1
+    else
+        [[ ! -e "$target" && ! -L "$target" ]]
+    fi
+}
+
+_txn_verify_restored() {
+    local snap="$1" apps_dir="$2" db="$3" history="$4" data_home="$5"
+    local id name existed failed=0 consents_dir
+    consents_dir="$(_ulpm_consents_dir)"
+    while IFS=$'\t' read -r id name existed; do
+        _txn_verify_tree "$snap/apps/$name" "$apps_dir/$name" "$existed" || {
+            error "Rollback verification failed for application directory: $name"
+            failed=1
+        }
+        _txn_verify_file "$snap/icons/$id.png" "$data_home/icons/hicolor/256x256/apps/$id.png" || { error "Rollback verification failed for 256px icon: $id"; failed=1; }
+        _txn_verify_file "$snap/icons_512/$id.png" "$data_home/icons/hicolor/512x512/apps/$id.png" || { error "Rollback verification failed for 512px icon: $id"; failed=1; }
+        _txn_verify_file "$snap/desktop/$id.desktop" "$data_home/applications/$id.desktop" || { error "Rollback verification failed for launcher: $id"; failed=1; }
+        _txn_verify_file "$snap/consents/$id.json" "$consents_dir/$id.json" || { error "Rollback verification failed for consent record: $id"; failed=1; }
+    done < <(jq -r '.items[] | [.id, .name, (.existed | tostring)] | @tsv' "$snap/meta.json")
+
+    if [[ "$(jq -r '.db_existed' "$snap/meta.json")" == true ]]; then
+        _txn_verify_file "$snap/installed.db" "$db" || { error "Rollback verification failed for installed.db"; failed=1; }
+    else
+        [[ ! -e "$db" && ! -L "$db" ]] || { error "Rollback verification found an installed.db that did not exist before."; failed=1; }
+    fi
+
+    if [[ "$(jq -r '.history_existed' "$snap/meta.json")" == true ]]; then
+        _txn_verify_tree "$snap/history" "$history" 1 || { error "Rollback verification failed for package history"; failed=1; }
+    else
+        [[ ! -e "$history" && ! -L "$history" ]] || { error "Rollback verification found a history directory that did not exist before."; failed=1; }
+    fi
+    (( failed == 0 ))
 }
 
 _txn_rollback() {
     local snap="$1" apps_dir="$2" db="$3" history="$4" data_home="$5"
-    [[ -n "$snap" && -d "$snap" ]] || return 0
-    local failed=0 i name existed target id
-    local meta_wal="$snap/meta.json"
-
-    local -a t_names=() t_existed=() t_ids=()
-    if [[ -f "$meta_wal" ]]; then
-        while IFS=$'\t' read -r mid mname mex; do
-            [[ -n "$mid" ]] || continue
-            t_ids+=("$mid")
-            t_names+=("$mname")
-            t_existed+=("$mex")
-        done < <(jq -r '.items[]? | [.id, .name, (.existed|tostring)] | @tsv' "$meta_wal" 2>/dev/null || true)
+    [[ -n "$snap" ]] || return 1
+    if ! _txn_validate_meta "$snap"; then
+        error "Refusing rollback without a complete, valid snapshot."
+        return 1
     fi
 
-    # LIFO Rollback (strict reverse order of installation mutations)
-    for ((i=${#t_names[@]}-1; i>=0; i--)); do
+    local failed=0 i id name existed consents_dir
+    local -a t_ids=() t_names=() t_existed=()
+    while IFS=$'\t' read -r id name existed; do
+        t_ids+=("$id")
+        t_names+=("$name")
+        t_existed+=("$existed")
+    done < <(jq -r '.items[] | [.id, .name, (.existed | tostring)] | @tsv' "$snap/meta.json")
+    consents_dir="$(_ulpm_consents_dir)"
+
+    # LIFO rollback. Every step is idempotent because the snapshot stays intact.
+    for ((i = ${#t_names[@]} - 1; i >= 0; i--)); do
+        id="${t_ids[$i]}"
         name="${t_names[$i]}"
         existed="${t_existed[$i]}"
-        target="$apps_dir/$name"
-        rm -rf -- "$target" || failed=1
-        if [[ "$existed" == 1 && -d "$snap/apps/$name" ]]; then
-            mkdir -p -- "$apps_dir" && cp -a -- "$snap/apps/$name" "$target" || failed=1
-            sync_dir "$apps_dir" 2>/dev/null || true
-        fi
-        id="${t_ids[$i]}"
+        _txn_restore_tree "$snap/apps/$name" "$apps_dir/$name" "$existed" || failed=1
         _txn_restore_file "$snap/icons/$id.png" "$data_home/icons/hicolor/256x256/apps/$id.png" || failed=1
         _txn_restore_file "$snap/icons_512/$id.png" "$data_home/icons/hicolor/512x512/apps/$id.png" || failed=1
         _txn_restore_file "$snap/desktop/$id.desktop" "$data_home/applications/$id.desktop" || failed=1
+        _txn_restore_file "$snap/consents/$id.json" "$consents_dir/$id.json" || failed=1
     done
 
-    if [[ -f "$snap/installed.db" ]]; then
-        mkdir -p -- "$(dirname -- "$db")" 2>/dev/null || true
-        cp -a -- "$snap/installed.db" "$db.restore.$$" && \
-            sync_file "$db.restore.$$" 2>/dev/null && \
-            mv -f -- "$db.restore.$$" "$db" || failed=1
-        sync_dir "$(dirname -- "$db")" 2>/dev/null || true
+    if [[ "$(jq -r '.db_existed' "$snap/meta.json")" == true ]]; then
+        _txn_restore_file "$snap/installed.db" "$db" || failed=1
+    else
+        rm -f -- "$db" || failed=1
+        sync_dir "$(dirname -- "$db")" || failed=1
     fi
 
-    if [[ -d "$history" && -f "$snap/history.before" ]]; then
-        local f base tmp_hist_list
-        tmp_hist_list="$(mktemp "${ULPM_CACHE_HOME:-/tmp}/hist_rb.XXXXXX")" || failed=1
-        if [[ -f "$tmp_hist_list" ]]; then
-            find "$history" -mindepth 1 -maxdepth 1 -type f -print0 2>/dev/null > "$tmp_hist_list"
-            while IFS= read -r -d '' f; do
-                base="$(basename -- "$f")"
-                grep -Fqx -- "$base" "$snap/history.before" 2>/dev/null || rm -f -- "$f" || failed=1
-            done < "$tmp_hist_list"
-            rm -f -- "$tmp_hist_list"
-        fi
+    if [[ "$(jq -r '.history_existed' "$snap/meta.json")" == true ]]; then
+        _txn_restore_tree "$snap/history" "$history" 1 || failed=1
+    else
+        _txn_restore_tree "" "$history" 0 || failed=1
     fi
 
-    refresh_desktop_environment
-    (( failed == 0 ))
+    if (( failed == 0 )) && _txn_verify_restored "$snap" "$apps_dir" "$db" "$history" "$data_home"; then
+        refresh_desktop_environment >/dev/null 2>&1 || true
+        return 0
+    fi
+    error "Rollback could not be verified; the snapshot is retained at: $snap"
+    return 1
 }
 
-# Post-crash recovery engine
+# Post-crash recovery engine. A journal is never deleted unless its snapshot
+# was validated, restored and verified.
 cmd_transaction_recover() {
     local wal_dir
     wal_dir="$(_txn_wal_dir)"
@@ -111,27 +245,94 @@ cmd_transaction_recover() {
     local data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
     local history="${ULPM_DATA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/ulpm}/history"
 
-    local j snap_path
+    local failed=0 j snap_path
     for j in "${journals[@]}"; do
         snap_path="$(head -n 1 "$j" 2>/dev/null | tr -d '\r\n' || true)"
-        if [[ -n "$snap_path" && -d "$snap_path" ]] && _safe_managed_dir "$snap_path"; then
-            log "Recovering from snapshot: $snap_path..."
-            if _txn_rollback "$snap_path" "$apps_dir" "$db" "$history" "$data_home"; then
-                info "Successfully rolled back interrupted transaction."
-                rm -rf -- "$snap_path" "$j"
-                sync_dir "$wal_dir" 2>/dev/null || true
-            else
-                error "Failed to cleanly recover transaction at $snap_path; leaving files in place for inspection."
-            fi
-        else
-            rm -f -- "$j"
-            sync_dir "$wal_dir" 2>/dev/null || true
+        if [[ -z "$snap_path" ]]; then
+            error "Transaction journal is empty: $j. Journal retained; resolve it explicitly."
+            failed=1
+            continue
+        fi
+        if ! _txn_snapshot_allowed "$snap_path"; then
+            error "Transaction snapshot path is outside ULPM state/cache: $snap_path (journal: $j)."
+            error "Journal retained; no files were deleted."
+            failed=1
+            continue
+        fi
+        if [[ ! -d "$snap_path" ]]; then
+            error "Transaction snapshot is missing: $snap_path (journal: $j)."
+            error "Journal retained. Restore the snapshot or abandon the journal explicitly."
+            failed=1
+            continue
+        fi
+        if ! _txn_validate_meta "$snap_path"; then
+            error "Transaction metadata is invalid for $snap_path (journal: $j)."
+            error "Journal and snapshot retained; resolve them explicitly."
+            failed=1
+            continue
+        fi
+
+        log "Recovering from snapshot: $snap_path..."
+        if ! _txn_rollback "$snap_path" "$apps_dir" "$db" "$history" "$data_home"; then
+            error "Recovery failed at $snap_path; journal and snapshot retained."
+            failed=1
+            continue
+        fi
+        info "Rollback restored and verified: $snap_path"
+
+        if ! rm -f -- "$j"; then
+            error "Could not remove recovered journal: $j"
+            failed=1
+            continue
+        fi
+        if ! sync_dir "$wal_dir"; then
+            warn "Journal removal could not be made durable; snapshot retained at $snap_path."
+            failed=1
+            continue
+        fi
+        if ! rm -rf -- "$snap_path"; then
+            warn "Could not remove recovered snapshot: $snap_path"
+        elif ! sync_dir "$(dirname -- "$snap_path")"; then
+            warn "Snapshot removal could not be made durable: $snap_path"
         fi
     done
 
     if (( release_needed == 1 )); then
         release_lock
     fi
+    (( failed == 0 ))
+}
+
+# Explicit operator action: retain the journal and snapshot under abandoned/
+# instead of pretending recovery succeeded.
+cmd_transaction_abandon() {
+    local journal_arg="${1:-}" wal_dir j snap_path dest ts
+    [[ -n "$journal_arg" ]] || { error 'Usage: ulpm transaction abandon <journal.wal|txn-id>'; return 2; }
+    wal_dir="$(_txn_wal_dir)"
+    if [[ "$journal_arg" == */* ]]; then
+        j="$journal_arg"
+    else
+        j="$wal_dir/${journal_arg%.wal}.wal"
+    fi
+    [[ -f "$j" && ! -L "$j" ]] || { error "Transaction journal not found: $j"; return 1; }
+    [[ "$(dirname -- "$j")" == "$wal_dir" ]] || { error "Journal must be inside $wal_dir"; return 1; }
+
+    snap_path="$(head -n 1 "$j" 2>/dev/null | tr -d '\r\n' || true)"
+    if [[ -n "$snap_path" ]] && ! _txn_snapshot_allowed "$snap_path"; then
+        error "Snapshot path is outside ULPM state/cache: $snap_path"
+        return 1
+    fi
+
+    ts="$(date +%s)"
+    dest="${ULPM_STATE_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/ulpm}/abandoned/${ts}-$(basename -- "$j" .wal)"
+    mkdir -p -- "$dest" || return 1
+    mv -- "$j" "$dest/" || return 1
+    if [[ -n "$snap_path" && -d "$snap_path" ]]; then
+        mv -- "$snap_path" "$dest/snapshot" || { warn "Journal moved but snapshot could not be moved: $snap_path"; return 1; }
+    fi
+    sync_dir "$wal_dir" 2>/dev/null || warn "Could not sync journal directory after abandonment."
+    warn "Transaction abandoned without rollback. Journal and snapshot retained at: $dest"
+    return 0
 }
 
 cmd_transaction() {
@@ -143,10 +344,14 @@ cmd_transaction() {
             cmd_transaction_recover
             return $?
             ;;
+        abandon)
+            cmd_transaction_abandon "$@"
+            return $?
+            ;;
         install)
             ;;
         *)
-            error 'Usage: ulpm transaction <install|recover> [args...]'
+            error 'Usage: ulpm transaction <install|recover|abandon> [args...]'
             return 2
             ;;
     esac
@@ -210,13 +415,16 @@ cmd_transaction() {
     fi
 
     local work_root="${ULPM_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/ulpm}/transactions"
-    local wal_dir
+    local wal_dir snap_root
     wal_dir="$(_txn_wal_dir)"
-    mkdir -p -- "$work_root" "$wal_dir" || { release_lock; return 1; }
+    snap_root="$(_txn_state_root)"
+    mkdir -p -- "$work_root" "$wal_dir" "$snap_root" || { release_lock; return 1; }
+    chmod 700 -- "$snap_root" 2>/dev/null || true
 
-    local work wal_file txn_uuid
+    local work snap wal_file txn_uuid
     txn_uuid="txn_${$}_${RANDOM}"
     work="$(mktemp -d "$work_root/${txn_uuid}.XXXXXX")" || { release_lock; return 1; }
+    snap="$snap_root/${txn_uuid}"
     wal_file="$wal_dir/${txn_uuid}.wal"
 
     local db="${ULPM_DB:-${ULPM_DATA_HOME:-$HOME/.local/share/ulpm}/installed.db}"
@@ -236,33 +444,51 @@ cmd_transaction() {
         error "Refusing symlinked application directory: $apps_dir"
         return 1
     }
-    mkdir -p -- "$work/snap/apps" "$work/snap/icons" "$work/snap/icons_512" "$work/snap/desktop" "$work/packages" "$apps_dir" "$(dirname -- "$db")" || {
-        rm -rf -- "$work"
+    mkdir -p -- "$snap/apps" "$snap/icons" "$snap/icons_512" "$snap/desktop" "$snap/consents" \
+        "$work/packages" "$apps_dir" "$(dirname -- "$db")" || {
+        rm -rf -- "$work" "$snap"
         release_lock
         return 1
     }
+    chmod 700 -- "$snap" 2>/dev/null || true
     [[ ! -L "$db" ]] || {
-        rm -rf -- "$work"
+        rm -rf -- "$work" "$snap"
         release_lock
         error 'Refusing symlinked installed database.'
         return 1
     }
-    if [[ -f "$db" ]]; then
-        cp -a -- "$db" "$work/snap/installed.db" || {
-            rm -rf -- "$work"
+
+    local db_existed=false history_existed=false
+    if [[ -e "$db" ]]; then
+        [[ -f "$db" ]] || {
+            rm -rf -- "$work" "$snap"
+            release_lock
+            error "Installed database is not a regular file: $db"
+            return 1
+        }
+        cp -a -- "$db" "$snap/installed.db" || {
+            rm -rf -- "$work" "$snap"
             release_lock
             error 'Could not snapshot installed database.'
             return 1
         }
+        db_existed=true
     fi
-    mkdir -p -- "$history" || { rm -rf -- "$work"; release_lock; return 1; }
-
-    shopt -s nullglob
-    local hf
-    for hf in "$history"/*; do
-        [[ -f "$hf" ]] && printf '%s\n' "${hf##*/}"
-    done > "$work/snap/history.before"
-    shopt -u nullglob
+    if [[ -e "$history" ]]; then
+        [[ -d "$history" && ! -L "$history" ]] || {
+            rm -rf -- "$work" "$snap"
+            release_lock
+            error "Refusing unsafe package history directory: $history"
+            return 1
+        }
+        cp -a -- "$history" "$snap/history" || {
+            rm -rf -- "$work" "$snap"
+            release_lock
+            error 'Could not snapshot package history.'
+            return 1
+        }
+        history_existed=true
+    fi
 
     local -a plan=()
     local -a plan_cmd=(--upgrade-roots)
@@ -402,7 +628,7 @@ cmd_transaction() {
                 error "Unsafe existing package directory: $apps_dir/$name"
                 return 1
             }
-            cp -a -- "$apps_dir/$name" "$work/snap/apps/$name" || { rm -rf -- "$work"; release_lock; return 1; }
+            cp -a -- "$apps_dir/$name" "$snap/apps/$name" || { rm -rf -- "$work" "$snap"; release_lock; return 1; }
             TXN_EXISTED+=(1)
         else
             TXN_EXISTED+=(0)
@@ -420,8 +646,8 @@ cmd_transaction() {
                 return 1
             }
             if [[ -f "$icon_target" ]]; then
-                cp -a -- "$icon_target" "$work/snap/$snap_subdir/$id.png" || {
-                    rm -rf -- "$work"
+                cp -a -- "$icon_target" "$snap/$snap_subdir/$id.png" || {
+                    rm -rf -- "$work" "$snap"
                     release_lock
                     error "Could not snapshot $isize icon for '$id'."
                     return 1
@@ -437,24 +663,63 @@ cmd_transaction() {
             return 1
         }
         if [[ -f "$desktop_target" ]]; then
-            cp -a -- "$desktop_target" "$work/snap/desktop/$id.desktop" || {
-                rm -rf -- "$work"
+            cp -a -- "$desktop_target" "$snap/desktop/$id.desktop" || {
+                rm -rf -- "$work" "$snap"
                 release_lock
                 error "Could not snapshot launcher for '$id'."
+                return 1
+            }
+        fi
+
+        local consent_target
+        consent_target="$(_ulpm_consents_dir)/$id.json"
+        [[ ! -L "$consent_target" ]] || {
+            rm -rf -- "$work" "$snap"
+            release_lock
+            error "Refusing symlinked consent record for '$id'."
+            return 1
+        }
+        if [[ -f "$consent_target" ]]; then
+            cp -a -- "$consent_target" "$snap/consents/$id.json" || {
+                rm -rf -- "$work" "$snap"
+                release_lock
+                error "Could not snapshot consent record for '$id'."
                 return 1
             }
         fi
     done
 
     # Durable WAL Manifest initialization
-    local wal_meta='{"items":[]}'
+    local wal_meta
+    wal_meta="$(jq -cn --argjson db "$db_existed" --argjson hist "$history_existed" \
+        --arg txn "$txn_uuid" '{format:1, txn_id:$txn, created:(now|floor), db_existed:$db, history_existed:$hist, items:[]}')" || {
+        rm -rf -- "$work" "$snap"
+        release_lock
+        return 1
+    }
     local i
     for ((i=0; i<${#TXN_IDS[@]}; i++)); do
         wal_meta="$(jq --arg id "${TXN_IDS[$i]}" --arg name "${TXN_NAMES[$i]}" --argjson ex "${TXN_EXISTED[$i]}" \
             '.items += [{id: $id, name: $name, existed: $ex}]' <<< "$wal_meta")"
     done
-    durable_write "$work/snap/meta.json" "$wal_meta" 600 || { rm -rf -- "$work"; release_lock; return 1; }
-    durable_write "$wal_file" "$work/snap" 600 || { rm -rf -- "$work"; release_lock; return 1; }
+    if ! durable_write "$snap/meta.json" "$wal_meta" 600; then
+        rm -rf -- "$work" "$snap"
+        release_lock
+        error 'Could not write durable transaction metadata.'
+        return 1
+    fi
+    if ! _txn_validate_meta "$snap"; then
+        rm -rf -- "$work" "$snap"
+        release_lock
+        error 'Transaction snapshot metadata failed validation before commit.'
+        return 1
+    fi
+    if ! durable_write "$wal_file" "$snap" 600; then
+        rm -rf -- "$work" "$snap"
+        release_lock
+        error 'Could not write durable transaction journal.'
+        return 1
+    fi
 
     local txn_committed=0
 
@@ -463,13 +728,20 @@ cmd_transaction() {
     _txn_handler() {
         local sig="${1:-UNKNOWN}"
         trap - INT TERM HUP EXIT
-        if (( txn_committed == 0 )) && [[ -n "${work:-}" && -d "$work/snap" ]]; then
-            error "Transaction interrupted by $sig; executing atomic LIFO rollback..."
-            if _txn_rollback "$work/snap" "$apps_dir" "$db" "$history" "$data_home"; then
-                rm -rf -- "$work" "$wal_file"
-                sync_dir "$wal_dir" 2>/dev/null || true
+        if (( txn_committed == 0 )) && [[ -n "${snap:-}" && -d "$snap" ]]; then
+            error "Transaction interrupted by $sig; executing LIFO rollback..."
+            if _txn_rollback "$snap" "$apps_dir" "$db" "$history" "$data_home"; then
+                if rm -f -- "$wal_file" && sync_dir "$wal_dir"; then
+                    rm -rf -- "$snap"
+                    sync_dir "$snap_root" 2>/dev/null || true
+                else
+                    warn "Rollback verified but journal cleanup was not durable; snapshot retained at: $snap"
+                fi
+            else
+                error "CRITICAL: Rollback failed after $sig; journal and snapshot retained at: $wal_file / $snap"
             fi
         fi
+        rm -rf -- "${work:-}" 2>/dev/null || true
         release_lock
         case "$sig" in
             INT)  exit 130 ;;
@@ -501,24 +773,49 @@ cmd_transaction() {
 
     if (( rc != 0 )); then
         error "Transaction failed while installing '$id'; performing LIFO rollback..."
-        if _txn_rollback "$work/snap" "$apps_dir" "$db" "$history" "$data_home"; then
-            error 'Transaction successfully rolled back; system state restored.'
-            rm -rf -- "$work" "$wal_file"
-            sync_dir "$wal_dir" 2>/dev/null || true
+        if _txn_rollback "$snap" "$apps_dir" "$db" "$history" "$data_home"; then
+            error 'Transaction rolled back and verified; system state restored.'
+            if rm -f -- "$wal_file" && sync_dir "$wal_dir"; then
+                rm -rf -- "$snap"
+                sync_dir "$snap_root" 2>/dev/null || true
+            else
+                warn "Rollback verified but journal cleanup was not durable; snapshot retained at: $snap"
+            fi
         else
-            error "CRITICAL: Rollback failed. Recovery snapshot retained at: $work/snap"
+            error "CRITICAL: Rollback failed. Journal and snapshot retained at: $wal_file / $snap"
         fi
+        rm -rf -- "$work"
         txn_committed=1
         trap - INT TERM HUP
         release_lock
         return "$rc"
     fi
 
-    # Commit phase: sync storage and remove WAL log atomically
-    sync_dir "$apps_dir" 2>/dev/null || true
-    sync_dir "$(dirname -- "$db")" 2>/dev/null || true
-    rm -rf -- "$work" "$wal_file"
-    sync_dir "$wal_dir" 2>/dev/null || true
+    # Commit phase: make the installed state durable before retiring the journal.
+    if ! sync_dir "$apps_dir" || ! sync_dir "$(dirname -- "$db")"; then
+        error "Commit could not be made durable; journal and snapshot retained at: $wal_file / $snap"
+        txn_committed=1
+        trap - INT TERM HUP
+        release_lock
+        return 1
+    fi
+    if ! rm -f -- "$wal_file"; then
+        error "Could not remove the committed transaction journal: $wal_file"
+        txn_committed=1
+        trap - INT TERM HUP
+        release_lock
+        return 1
+    fi
+    if ! sync_dir "$wal_dir"; then
+        error "Journal removal could not be made durable; snapshot retained at: $snap"
+        txn_committed=1
+        trap - INT TERM HUP
+        release_lock
+        return 1
+    fi
+    rm -rf -- "$snap"
+    sync_dir "$snap_root" 2>/dev/null || warn "Snapshot removal could not be made durable."
+    rm -rf -- "$work"
 
     txn_committed=1
     trap - INT TERM HUP

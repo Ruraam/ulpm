@@ -37,22 +37,30 @@ sync_file() {
     local target="${1:-}"
     [[ -n "$target" && -f "$target" ]] || return 0
     if command -v python3 >/dev/null 2>&1; then
-        python3 -c "import os, sys; f = os.open(sys.argv[1], os.O_RDONLY); os.fsync(f); os.close(f)" "$target" 2>/dev/null && return 0
+        if python3 -c "import os, sys; f = os.open(sys.argv[1], os.O_RDONLY); os.fsync(f); os.close(f)" "$target" 2>/dev/null; then
+            return 0
+        fi
     fi
     if command -v sync >/dev/null 2>&1; then
-        sync "$target" 2>/dev/null || sync 2>/dev/null || true
+        sync "$target" 2>/dev/null && return 0
+        sync 2>/dev/null && return 0
     fi
+    return 1
 }
 
 sync_dir() {
     local dir="${1:-}"
     [[ -n "$dir" && -d "$dir" ]] || return 0
     if command -v python3 >/dev/null 2>&1; then
-        python3 -c "import os, sys; d = os.open(sys.argv[1], os.O_RDONLY); os.fsync(d); os.close(d)" "$dir" 2>/dev/null && return 0
+        if python3 -c "import os, sys; d = os.open(sys.argv[1], os.O_RDONLY); os.fsync(d); os.close(d)" "$dir" 2>/dev/null; then
+            return 0
+        fi
     fi
     if command -v sync >/dev/null 2>&1; then
-        sync "$dir" 2>/dev/null || sync 2>/dev/null || true
+        sync "$dir" 2>/dev/null && return 0
+        sync 2>/dev/null && return 0
     fi
+    return 1
 }
 
 durable_write() {
@@ -69,12 +77,15 @@ durable_write() {
         return 1
     fi
 
-    sync_file "$tmp_file"
+    if ! sync_file "$tmp_file"; then
+        rm -f -- "$tmp_file"
+        return 1
+    fi
     if ! mv -f -- "$tmp_file" "$dest"; then
         rm -f -- "$tmp_file"
         return 1
     fi
-    sync_dir "$dest_dir"
+    sync_dir "$dest_dir" || return 1
 }
 
 normalize_target() {
