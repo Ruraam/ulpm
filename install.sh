@@ -101,10 +101,10 @@ confirm() {
     [ "${ASSUME_YES:-false}" = true ] && return 0
     if [ -t 0 ]; then
         printf '%b' "$prompt"
-        read -r reply || reply=""
+        read -r reply || return 1
     elif [ -r /dev/tty ]; then
         printf '%b' "$prompt"
-        read -r reply < /dev/tty || reply=""
+        read -r reply < /dev/tty || return 1
     else
         warn "No terminal available for confirmation; re-run with -y/--yes to proceed."
         return 1
@@ -309,6 +309,18 @@ uninstall_ulpm() {
     fi
 
     local user_bin="${XDG_BIN_HOME:-$target_home/.local/bin}"
+    case "$user_bin" in
+        /*) ;;
+        *) die "Refusing uninstall: binary directory is not absolute: $user_bin" ;;
+    esac
+    case "$user_bin" in
+        "/"|"/usr"|"/usr/bin"|"/usr/sbin"|"/usr/local"|"/bin"|"/sbin"|"/etc"|"/home"|"/root"|"/var"|"/tmp")
+            die "Refusing unsafe uninstall binary directory: $user_bin"
+            ;;
+    esac
+    case "$user_bin" in
+        *$'\n'*|*$'\r'*|*:*) die "Uninstall binary directory contains an unsafe character: $user_bin" ;;
+    esac
     local data_home="${XDG_DATA_HOME:-$target_home/.local/share}"
     local cache_home="${XDG_CACHE_HOME:-$target_home/.cache}"
     local config_home="${XDG_CONFIG_HOME:-$target_home/.config}"
@@ -598,7 +610,7 @@ case "$BIN_DIR" in
     *) die "Binary directory must be an absolute path: $BIN_DIR" ;;
 esac
 case "$BIN_DIR" in
-    "/"|"/usr"|"/usr/local"|"/bin"|"/sbin"|"/etc"|"/home"|"/root"|"/var"|"/tmp")
+    "/"|"/usr"|"/usr/bin"|"/usr/sbin"|"/usr/local"|"/bin"|"/sbin"|"/etc"|"/home"|"/root"|"/var"|"/tmp")
         die "Refusing unsafe binary directory: $BIN_DIR"
         ;;
 esac

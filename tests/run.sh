@@ -827,6 +827,34 @@ assert_false "uninstall ignores an inherited LIB_DIR" \
 assert_true "non-interactive uninstall without -y is refused" \
     grep -Fq 'Uninstallation cancelled' "$TEST_TMP/uninstall-no.out"
 
+CONFIRM_HOME="$TEST_TMP/confirm-home"
+mkdir -p "$CONFIRM_HOME"
+(
+    # shellcheck disable=SC2030,SC2031
+    export HOME="$CONFIRM_HOME" XDG_CONFIG_HOME="$CONFIRM_HOME/.config" \
+        XDG_DATA_HOME="$CONFIRM_HOME/.local/share" XDG_CACHE_HOME="$CONFIRM_HOME/.cache" \
+        XDG_STATE_HOME="$CONFIRM_HOME/.local/state" NO_COLOR=1
+    bash "$ROOT_DIR/install.sh" --user --no-deps < /dev/null \
+        > "$TEST_TMP/confirm-eof.out" 2>&1 || true
+)
+assert_false "EOF on a default-yes confirmation is a refusal" \
+    test -e "$CONFIRM_HOME/.local/share/applications/ulpm-handler.desktop"
+
+B15_LOG="$TEST_TMP/xdg-bin-home-rm.log"
+(
+    # shellcheck disable=SC2030,SC2031
+    export HOME="$TEST_TMP/xdg-bin-home" XDG_CONFIG_HOME="$TEST_TMP/xdg-bin-home/.config" \
+        XDG_DATA_HOME="$TEST_TMP/xdg-bin-home/.local/share" XDG_CACHE_HOME="$TEST_TMP/xdg-bin-home/.cache" \
+        XDG_STATE_HOME="$TEST_TMP/xdg-bin-home/.local/state" XDG_BIN_HOME=/usr/bin B15_LOG NO_COLOR=1
+    mkdir -p "$HOME"
+    # shellcheck disable=SC2317,SC2329
+    rm() { printf 'RM %s\n' "$*" >> "$B15_LOG"; }
+    export -f rm
+    bash "$ROOT_DIR/install.sh" --uninstall -y > "$TEST_TMP/xdg-bin-home.out" 2>&1 || true
+)
+assert_false "uninstall refuses an unsafe XDG_BIN_HOME before deleting" \
+    grep -Fq '/usr/bin/ulpm' "$B15_LOG"
+
 # Cryptography, trailer and publisher fingerprint
 if ! command -v openssl >/dev/null 2>&1; then
     fail "openssl is required for crypto tests"
