@@ -84,6 +84,24 @@ _manage_check_publisher_pin() {
     return 1
 }
 
+# A name is owned by the app_id and publisher that installed it first.
+_manage_assert_name_owner() {
+    local db_file="$1" name="$2" app_id="$3" new_fp="$4" owner owner_id owner_fp
+    owner="$(_db_get_entry_by_name "$db_file" "$name" 2>/dev/null || true)"
+    [[ -n "$owner" ]] || return 0
+    IFS=$'\t' read -r owner_id owner_fp <<< "$owner"
+    if [[ "$owner_id" == "$app_id" && "$owner_fp" == "$new_fp" ]]; then
+        return 0
+    fi
+    if [[ "$owner_id" == "$app_id" && "${ULPM_ALLOW_KEY_ROTATION:-0}" == 1 ]]; then
+        warn "Installation name '$name' accepted for '$app_id' after an explicit publisher rotation."
+        return 0
+    fi
+    error "Installation name '$name' is owned by '$owner_id' (publisher ${owner_fp:-unpinned})."
+    error "Package '$app_id' (publisher ${new_fp:-unsigned}) cannot claim it; use another name or remove the owner."
+    return 1
+}
+
 _db_upsert_entry() {
     local db_file="$1" app_id="$2" app_name="$3" app_ver="$4" origin="$5" fingerprint="${6:-}"
     local db_dir db_tmp db_mode
@@ -781,6 +799,10 @@ cmd_install() {
         _manage_cleanup_install "$tmp_lpk" ""
         return 1
     fi
+    if ! _manage_assert_name_owner "$db_file" "$app_name" "$app_id" "$new_publisher_fp"; then
+        _manage_cleanup_install "$tmp_lpk" ""
+        return 1
+    fi
 
     # Check if application is already installed (unless --reinstall)
     if [[ -s "$db_file" ]] && (( reinstall == 0 )); then
@@ -851,6 +873,11 @@ cmd_install() {
         error "Refusing to install through a symlinked application directory: $dest_dir"
         return 1
     }
+    if [[ -e "$dest_dir" ]] && ! _db_get_entry_by_name "$db_file" "$app_name" >/dev/null 2>&1; then
+        _manage_cleanup_install "$tmp_lpk" ""
+        error "Refusing to replace '$dest_dir': the directory exists but has no ownership record."
+        return 1
+    fi
     mkdir -p -- "$dest_dir" || { _manage_cleanup_install "$tmp_lpk" ""; return 1; }
 
     local source_origin="${INSTALL_ORIGIN:-$raw_target}"

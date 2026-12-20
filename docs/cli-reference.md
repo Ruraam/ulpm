@@ -49,6 +49,8 @@ Targets:
 
 Repository installs are resolved to the highest matching version, downloaded to the cache, checked against the index SHA-256, and then installed. Before any state change, ULPM verifies the signature, manifest, declared dependencies and publisher fingerprint.
 
+An installation name is owned by the `app_id` and publisher that installed it first. A different owner is refused with both publishers named; the same owner can replace its own installation.
+
 Aliases: `-i`, `add`, `-a`.
 
 ### `remove`

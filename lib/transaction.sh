@@ -558,17 +558,6 @@ cmd_transaction() {
                 return 1
             }
         done
-        if [[ -f "$db" ]]; then
-            local dbid dbname rest
-            while IFS='|' read -r dbid dbname rest; do
-                if [[ "$dbname" == "$name" && "$dbid" != "$id" ]]; then
-                    rm -rf -- "$work"
-                    release_lock
-                    error "Installation name '$name' already belongs to package '$dbid'; refusing to replace it."
-                    return 1
-                fi
-            done < "$db"
-        fi
         pkg="$work/packages/$id.lpk"
         if ! _repo_fetch "${base%/}/$file" "$pkg"; then
             rm -rf -- "$work"
@@ -628,6 +617,13 @@ cmd_transaction() {
             error "Signed package metadata does not match repository index for '$id'."
             return 1
         }
+        local manifest_signer
+        manifest_signer="$(package_publisher_fingerprint "$pkg" 2>/dev/null || true)"
+        if ! _manage_assert_name_owner "$db" "$name" "$id" "$manifest_signer"; then
+            rm -rf -- "$work" "$snap"
+            release_lock
+            return 1
+        fi
         if [[ "$constraint" != "*" && -n "$constraint" ]] && \
            ! _deps_constraints_satisfied "$manifest_version" "${constraint//,/ }"; then
             rm -rf -- "$work"
