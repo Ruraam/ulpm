@@ -56,6 +56,7 @@ A manifest cannot grant itself permissions. The requested set is presented to th
 - Multi-package transactions never prompt; consent is deferred to the first run.
 - At first run, if no matching consent exists, ULPM prompts in an interactive terminal. Without a terminal it runs with the least-privilege defaults, never with the manifest's requested set.
 - Consent is tied to the application ID, the publisher fingerprint and a hash of the exact requested permission set. Changing the publisher or widening permissions requires a new consent.
+- The prompt shows the publisher fingerprint, every requested capability (including D-Bus `talk` and `own` rules, default D-Bus grants, GUI/X11 implications), the resolved Downloads target and, for rootfs packages, the execution mode. Package-controlled strings are rendered with control characters escaped.
 - Records live in `~/.config/ulpm/consents/<app_id>.json` (directory `0700`, files `0600`, atomic writes). They are outside an isolated application home and masked from an application that is granted the host home.
 
 ```bash
@@ -214,7 +215,7 @@ Named compatibility profiles are explicit and are part of the requested set (so 
 | :--- | :--- |
 | `desktop-compat` (`--desktop`) | Network, GPU, audio, GUI, DRI, input, Downloads read-write, removable media read-only |
 | `gaming` (`--gaming`) | Network, GPU, audio, GUI, DRI, input, hidraw, USB, Downloads read-write |
-| `strict` (`--strict`) | Ceiling applied to app and rootfs modes: no network, no session or system D-Bus, no custom binds, no `/media`, `/run/media`, `/mnt`, no shared `/dev/shm`, no audio, no input/hidraw/USB/KVM, no GPU/DRI, no framebuffer, home isolated, Downloads off; X11 off, Wayland allowed |
+| `strict` (`--strict`) | Ceiling applied to app and rootfs modes: no network, no session or system D-Bus, no custom binds, no `/media`, `/run/media`, `/mnt`, no shared `/dev/shm`, no audio, no input/hidraw/USB/KVM, no GPU/DRI, no framebuffer, home isolated, Downloads off; X11 off, Wayland allowed, IPC namespace unshared |
 
 Use `--compat <profile>` to select a named profile explicitly. Unknown names are rejected.
 

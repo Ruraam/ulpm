@@ -164,6 +164,41 @@ case "${STRICT_BW2[*]}" in
     *ULPM_HOST_DISPLAY*) pass "non-strict still forwards X11 display" ;;
     *) fail "non-strict still forwards X11 display" ;;
 esac
+
+CONSENT_MIN="$(_ulpm_permissions_minimal)"
+CONSENT_SHOW="$(jq -c '.dbus.session.talk=["org.example.Talk"] | .dbus.session.own=["org.freedesktop.secrets.*"] | .gui=true' <<< "$MAX_PERMS")"
+CONSENT_TEXT="$(_ulpm_consent_text io.lpk.demo "$CONSENT_SHOW" "" 'abcdef0123456789' app 2>/dev/null || true)"
+case "$CONSENT_TEXT" in
+    *"dbus own"*) pass "consent shows own D-Bus rules" ;;
+    *) fail "consent shows own D-Bus rules" ;;
+esac
+case "$CONSENT_TEXT" in
+    *"dbus defaults"*) pass "consent shows default D-Bus grants" ;;
+    *) fail "consent shows default D-Bus grants" ;;
+esac
+case "$CONSENT_TEXT" in
+    *"publisher fingerprint"*) pass "consent shows the publisher fingerprint" ;;
+    *) fail "consent shows the publisher fingerprint" ;;
+esac
+ROOTFS_CONSENT_TEXT="$(_ulpm_consent_text io.lpk.demo "$CONSENT_MIN" "" 'abcdef' rootfs 2>/dev/null || true)"
+case "$ROOTFS_CONSENT_TEXT" in
+    *"execution mode: rootfs"*) pass "consent announces rootfs execution" ;;
+    *) fail "consent announces rootfs execution" ;;
+esac
+ESC_RULE=$'org.example.\033[31m'
+ESC_PERMS="$(jq -c --arg rule "$ESC_RULE" '.dbus.session.talk=[$rule]' <<< "$CONSENT_MIN")"
+ESC_TEXT="$(_ulpm_permissions_describe "$ESC_PERMS" 2>/dev/null || true)"
+case "$ESC_TEXT" in
+    *$'\033'*) fail "consent renders ESC inert" ;;
+    *) pass "consent renders ESC inert" ;;
+esac
+case "$ESC_TEXT" in
+    *'^['*) pass "consent displays the escaped control sequence" ;;
+    *) fail "consent displays the escaped control sequence" ;;
+esac
+assert_false "no unconditional Recalbox share bind" \
+    grep -q '/recalbox/share' "$ULPM_LIB_DIR/sandbox.sh"
+
 # GitHub token boundary
 assert_true "allow token for HTTPS github.com" _stream_github_auth_allowed 'https://github.com/o/r/releases/download/x.lpk'
 assert_true "allow token for HTTPS githubusercontent" _stream_github_auth_allowed 'https://objects.githubusercontent.com/blob'
@@ -1529,6 +1564,7 @@ EOF
         assert_false "e2e strict rootfs cuts custom binds" grep -Fq -- "$STRICT_CUSTOM" "$STRICT_LOG"
         assert_false "e2e strict rootfs cuts X11" grep -Fq -- 'ULPM_HOST_DISPLAY' "$STRICT_LOG"
         assert_true "e2e strict rootfs keeps Wayland" grep -Fq -- 'ULPM_HOST_WAYLAND_DISPLAY' "$STRICT_LOG"
+        assert_true "e2e strict rootfs unshares IPC" grep -Fxq -- '--unshare-ipc' "$STRICT_LOG"
 
         # D-Bus fail-closed: no proxy means no bus unless explicitly unfiltered.
         DBUS_STAGE="$E2E_DIR/stage-dbus"
