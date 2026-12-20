@@ -117,6 +117,18 @@ manifest_validate_json() {
     profile="$(jq -r '.compat_profile // empty' <<< "$raw")"
     mode="$(jq -r '.launch.mode // .session.mode // empty' <<< "$raw")"
 
+    if jq -e 'has("id")' <<< "$raw" >/dev/null 2>&1 && [[ -z "$id" ]]; then
+        error "Invalid manifest: id is present but empty."
+        return 1
+    fi
+    if jq -e 'has("name")' <<< "$raw" >/dev/null 2>&1 && [[ -z "$name" ]]; then
+        error "Invalid manifest: name is present but empty."
+        return 1
+    fi
+    if [[ -z "$id" && -z "$name" ]]; then
+        error "Invalid manifest: at least one of id or name is required."
+        return 1
+    fi
     if [[ -n "$id" ]]; then
         if ! is_safe_app_id "$id" || [[ ${#id} -gt 128 ]]; then
             error "Invalid manifest: id must match ^[A-Za-z0-9_][A-Za-z0-9._-]*$ (max 128), without '..'."
@@ -201,7 +213,7 @@ manifest_validate_json() {
             *) error "Invalid manifest: unknown launch/session mode '$mode'."; return 1 ;;
         esac
     fi
-    if jq -e 'has("launch.session_cmd")' <<< "$raw" >/dev/null 2>&1; then
+    if jq -e '(.launch | type) == "object" and (.launch | has("session_cmd"))' <<< "$raw" >/dev/null 2>&1; then
         jq -e '(.launch.session_cmd | type) == "string"
             or ((.launch.session_cmd | type) == "array"
                 and all(.launch.session_cmd[]; type == "string"))' <<< "$raw" >/dev/null 2>&1 || {
