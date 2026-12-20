@@ -55,7 +55,7 @@ manifest_validate_json() {
     extra="$(jq -r '
         keys - ["format_version","id","name","version","arch","exec","type","kind",
                 "dependencies","runtime","runtime_abi","abi","shared","permissions",
-                "compat_profile","description","chromium","network","launch","session"]
+                "compat_profile","description","chromium","network","launch","session","provenance"]
         | .[]' <<< "$raw" 2>/dev/null || true)"
     if [[ -n "$extra" ]]; then
         error "Invalid manifest: unknown field(s): $(tr '\n' ' ' <<< "$extra")"
@@ -97,6 +97,12 @@ manifest_validate_json() {
                 ((.session | keys) - ["mode"]) as $x
                 | if ($x|length) > 0 then bad("session: unknown field(s): " + ($x|join(", "))) else . end
              else bad("session must be an object") end)
+           else . end)
+        | (if has("provenance") then
+            (if (.provenance | type) == "object" then
+                ((.provenance | keys) - ["converter","source","upstream_sha256","generated"]) as $x
+                | if ($x|length) > 0 then bad("provenance: unknown field(s): " + ($x|join(", "))) else . end
+             else bad("provenance must be an object") end)
            else . end)
     ' <<< "$raw" >/dev/null 2>&1 || {
         error "Invalid manifest: a field has the wrong type or value."
@@ -218,6 +224,25 @@ manifest_validate_json() {
             or ((.launch.session_cmd | type) == "array"
                 and all(.launch.session_cmd[]; type == "string"))' <<< "$raw" >/dev/null 2>&1 || {
             error "Invalid manifest: launch.session_cmd must be a string or an array of strings."
+            return 1
+        }
+    fi
+
+    if jq -e 'has("provenance")' <<< "$raw" >/dev/null 2>&1; then
+        local converter prov_source prov_hash
+        converter="$(jq -r '.provenance.converter // empty' <<< "$raw")"
+        prov_source="$(jq -r '.provenance.source // empty' <<< "$raw")"
+        prov_hash="$(jq -r '.provenance.upstream_sha256 // empty' <<< "$raw")"
+        case "$converter" in
+            deb-pack|appimage|pack) ;;
+            *) error "Invalid manifest: unknown provenance converter '$converter'."; return 1 ;;
+        esac
+        [[ -n "$prov_source" && "$prov_source" != *$'\n'* && "$prov_source" != *$'\r'* ]] || {
+            error "Invalid manifest: provenance.source must be a non-empty single-line string."
+            return 1
+        }
+        [[ "$prov_hash" =~ ^[0-9a-f]{64}$ ]] || {
+            error "Invalid manifest: provenance.upstream_sha256 must be 64 lowercase hex characters."
             return 1
         }
     fi

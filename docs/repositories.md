@@ -310,14 +310,16 @@ ulrm publish
 | `init` | Create the repository and generate the release key if missing |
 | `add <files>` | Copy packages and sign unsigned ones with the release key (uses the structured `ulpm verify` verdict) |
 | `rebuild`, `index` | Rebuild and sign `index.json`, refresh the public key |
-| `publish` | Publish using `PUBLISH_METHOD` |
+| `publish` | Re-verify every package and the index, then publish using `PUBLISH_METHOD` |
 | `help` | Show usage |
+
+`publish` is fail-closed: it verifies the index signature, each indexed SHA-256, every package's structured `ulpm verify` verdict and target configuration before shipping. Placeholder targets (`your-user/...`, `user@server:...`) and option-like paths are refused. `KEY_NAME` must be a single safe path component, and `add` fails if no package was actually added.
 
 Publishing modes:
 
 - `local`: leaves the repository in `$PACKAGES_DIR` and prints the `ulpm repo add` command.
-- `rsync`: mirrors the packages to `REMOTE_PATH`.
-- `github`: publishes to a GitHub Pages branch and prints the public URL.
+- `rsync`: mirrors the packages to `REMOTE_PATH` (validated, passed after `--`).
+- `github`: publishes to a validated GitHub Pages branch and prints the public URL.
 
 Manual equivalent:
 

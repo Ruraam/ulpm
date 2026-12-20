@@ -266,8 +266,17 @@ ULRM_REPO="$TEST_TMP/ulrm-repo"
 ULRM_FAKE="$TEST_TMP/ulrm-fakebin"
 ULRM_GIT_LOG="$TEST_TMP/ulrm-git.log"
 mkdir -p "$ULRM_REPO/packages" "$ULRM_REPO/github-pages/.git" "$ULRM_FAKE"
-printf '{}\n' > "$ULRM_REPO/packages/index.json"
-: > "$ULRM_REPO/packages/release_key.pub"
+cmd_keygen release_key >/dev/null 2>&1
+printf '{"format":"ulpm-repository-v1","generated":"%s","sequence":1,"packages":[],"revocations":{"keys":[],"packages":[]}}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$ULRM_REPO/packages/index.json"
+openssl pkeyutl -sign -rawin -inkey "$ULPM_KEYS_DIR/release_key.priv" \
+    -in "$ULRM_REPO/packages/index.json" -out "$ULRM_REPO/packages/index.json.sig" 2>/dev/null
+cp -- "$ULPM_KEYS_DIR/release_key.pub" "$ULRM_REPO/packages/release_key.pub"
+cat > "$ULRM_FAKE/ulpm" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod 755 "$ULRM_FAKE/ulpm"
 printf '[remote "origin"]\n\turl = https://x-access-token:supersecret@github.com/owner/repo.git\n' \
     > "$ULRM_REPO/github-pages/.git/config"
 cat > "$ULRM_FAKE/git" <<'EOF'
@@ -474,6 +483,12 @@ assert_false "reject unknown launch field" manifest_validate_json '{"launch":{"m
 assert_false "reject type/kind disagreement" manifest_validate_json '{"type":"app","kind":"rootfs"}'
 assert_false "reject invalid launch mode" manifest_validate_json '{"launch":{"mode":"surprise"}}'
 assert_false "reject non-boolean permission" manifest_validate_json '{"permissions":{"network":"yes"}}'
+assert_true "accept a valid conversion provenance" manifest_validate_json \
+    '{"name":"x","provenance":{"converter":"deb-pack","source":"https://example.com/a.deb","upstream_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}'
+assert_false "reject provenance without an upstream hash" manifest_validate_json \
+    '{"name":"x","provenance":{"converter":"deb-pack","source":"https://example.com/a.deb"}}'
+assert_false "reject unknown provenance field" manifest_validate_json \
+    '{"name":"x","provenance":{"converter":"deb-pack","source":"x","upstream_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","extra":1}}'
 
 if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&1; then
     BAD_MANIFEST_STAGE="$TEST_TMP/bad-manifest-stage"
@@ -1114,6 +1129,81 @@ if command -v tar >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
         _self_update_safe_target "$SELF_TEST_HOME/.local/lib/ulpm" 'library directory'
 else
     skip "verified self-update (tar or sha256sum not installed)"
+fi
+
+# ulrm publish re-verification and converted-package provenance
+ULRM41_ROOT="$TEST_TMP/ulrm41"
+ULRM41_PKGS="$ULRM41_ROOT/packages"
+ULRM41_FAKE="$ULRM41_ROOT/fakebin"
+ULRM41_LOG="$ULRM41_ROOT/ulpm.log"
+mkdir -p "$ULRM41_PKGS" "$ULRM41_FAKE" "$ULRM41_ROOT/remote"
+cmd_keygen ulrm-release >/dev/null 2>&1
+ULRM41_PRIV="$ULPM_KEYS_DIR/ulrm-release.priv"
+ULRM41_PUB="$ULPM_KEYS_DIR/ulrm-release.pub"
+cp -- "$ULRM41_PUB" "$ULRM41_PKGS/"
+printf '{"format":"ulpm-repository-v1","generated":"%s","sequence":1,"packages":[],"revocations":{"keys":[],"packages":[]}}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$ULRM41_PKGS/index.json"
+openssl pkeyutl -sign -rawin -inkey "$ULRM41_PRIV" -in "$ULRM41_PKGS/index.json" \
+    -out "$ULRM41_PKGS/index.json.sig" 2>/dev/null
+printf 'fake package\n' > "$ULRM41_PKGS/demo.lpk"
+cat > "$ULRM41_FAKE/ulpm" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "${ULRM41_ULPM_LOG:?}"
+case "${1:-}" in
+    verify) exit "${FAKE_ULPM_VERIFY_RC:-0}" ;;
+esac
+exit 0
+EOF
+chmod 755 "$ULRM41_FAKE/ulpm"
+
+_ulrm41() (
+    local method="$1"
+    shift
+    # shellcheck disable=SC2030,SC2031
+    export PATH="$ULRM41_FAKE:$PATH" \
+        PUBLISH_METHOD="$method" REPO_DIR="$ULRM41_ROOT/repo" PACKAGES_DIR="$ULRM41_PKGS" \
+        KEY_NAME="${TEST_KEY_NAME:-ulrm-release}" GITHUB_REPO="${TEST_GITHUB_REPO:-owner/repo}" \
+        GITHUB_BRANCH="${TEST_GITHUB_BRANCH:-main}" REMOTE_PATH="${TEST_REMOTE_PATH:-$ULRM41_ROOT/remote}" \
+        ULRM41_ULPM_LOG="$ULRM41_LOG" FAKE_ULPM_VERIFY_RC="${TEST_VERIFY_RC:-0}"
+    bash "$ROOT_DIR/bin/ulrm" "$@"
+)
+
+ULRM41_OUT=""; ULRM41_RC=0
+ULRM41_OUT="$(TEST_VERIFY_RC=0 _ulrm41 local publish 2>&1)" || ULRM41_RC=$?
+if (( ULRM41_RC == 0 )); then
+    pass "publish re-verifies packages and index"
+else
+    fail "publish re-verifies packages and index (got: ${ULRM41_OUT//$'\n'/ })"
+fi
+assert_true "publish used the structured verify command" grep -Fq 'verify' "$ULRM41_LOG"
+assert_false "publish refuses placeholder repository target" \
+    TEST_GITHUB_REPO=your-user/ulpm-packages _ulrm41 github publish
+assert_false "publish refuses rsync option injection" \
+    TEST_REMOTE_PATH='--rsh=/bin/sh' _ulrm41 rsync publish
+assert_false "publish refuses a package that fails verification" \
+    TEST_VERIFY_RC=1 _ulrm41 local publish
+assert_false "KEY_NAME path traversal is refused" \
+    TEST_KEY_NAME='../evil' _ulrm41 local rebuild
+assert_false "add with no existing package is an error" \
+    _ulrm41 local add /definitely/not/a/package.lpk
+
+if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&1; then
+    PROV_STAGE="$TEST_TMP/provenance-stage"
+    PROV_PKG="$TEST_TMP/provenance.lpk"
+    mkdir -p "$PROV_STAGE/meta" "$PROV_STAGE/bin"
+    printf '#!/bin/sh\nexit 0\n' > "$PROV_STAGE/bin/demo"
+    chmod 755 "$PROV_STAGE/bin/demo"
+    jq -n '{id:"io.lpk.converted",name:"converted",version:"1.0.0",arch:"all",exec:"bin/demo",
+        provenance:{converter:"deb-pack",source:"https://example.com/a.deb",upstream_sha256:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' \
+        > "$PROV_STAGE/meta/manifest.json"
+    mksquashfs "$PROV_STAGE" "$PROV_PKG" -noappend -quiet >/dev/null 2>&1
+    PROV_INSPECT="$(cmd_inspect "$PROV_PKG" 2>&1 || true)"
+    case "$PROV_INSPECT" in
+        *"Converted package provenance"*) pass "inspect marks a converted package" ;;
+        *) fail "inspect marks a converted package" ;;
+    esac
+else
+    skip "converted package provenance in inspect (squashfs-tools not installed)"
 fi
 
 # WAL durability and pending-recovery guards (#39)

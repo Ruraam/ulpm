@@ -439,6 +439,7 @@ cmd_pack() {
     local shared_runtime=false
     local runtime_ref=""
     local compat_profile=""
+    local provenance_json="null"
     local dependencies_json='[]'
     [[ "${ULPM_NO_SCAN:-0}" == "1" ]] && no_scan=true
 
@@ -459,6 +460,15 @@ cmd_pack() {
                     shift 2
                 else
                     error "--compat requires a profile name (desktop-compat, gaming)."
+                    return 1
+                fi
+                ;;
+            --provenance)
+                if [[ -n "${2:-}" ]] && jq -e 'type == "object"' <<< "$2" >/dev/null 2>&1; then
+                    provenance_json="$2"
+                    shift 2
+                else
+                    error "--provenance requires a JSON object."
                     return 1
                 fi
                 ;;
@@ -507,7 +517,7 @@ cmd_pack() {
     local ver="${4:-1.0.0}"
 
     [[ -n "$src" ]] || {
-        error "Usage: ulpm pack [--no-scan] [--shared] [--runtime <id>] [--compat <profile>] [--dependency <id>] <source> [name] [out.lpk] [version]"
+        error "Usage: ulpm pack [--no-scan] [--shared] [--runtime <id>] [--compat <profile>] [--provenance <json>] [--dependency <id>] <source> [name] [out.lpk] [version]"
         return 1
     }
     [[ -e "$src" ]] || {
@@ -518,6 +528,10 @@ cmd_pack() {
         error "Cannot resolve source path: $src"
         return 1
     }
+    if [[ "$src" =~ \.(appimage|AppImage)$ && "$provenance_json" == "null" ]]; then
+        provenance_json="$(jq -cn --arg src "$src" --arg hash "$(sha256sum "$src" | awk '{print $1}')" \
+            '{converter:"appimage",source:$src,upstream_sha256:$hash}')" || return 1
+    fi
     check_dependencies mksquashfs jq openssl file || return 1
 
     local zstd_level="${ULPM_ZSTD_LEVEL:-15}"
@@ -574,6 +588,22 @@ cmd_pack() {
                 "$manifest_path" > "$merged_compat" || { rm -f -- "$merged_compat"; _cleanup_pack_stage; return 1; }
             cat -- "$merged_compat" > "$manifest_path" || { rm -f -- "$merged_compat"; _cleanup_pack_stage; return 1; }
             rm -f -- "$merged_compat"
+        fi
+        if [[ "$provenance_json" != "null" ]]; then
+            local prov_tmp
+            prov_tmp="$(mktemp "$cache_base/manifest_prov.XXXXXX.json")" || { _cleanup_pack_stage; return 1; }
+            if ! jq --argjson prov "$provenance_json" '.provenance = $prov' "$manifest_path" > "$prov_tmp"; then
+                rm -f -- "$prov_tmp"
+                _cleanup_pack_stage
+                return 1
+            fi
+            if ! cat -- "$prov_tmp" > "$manifest_path"; then
+                rm -f -- "$prov_tmp"
+                _cleanup_pack_stage
+                return 1
+            fi
+            rm -f -- "$prov_tmp"
+            rm -f -- "$prov_tmp"
         fi
         validate_manifest "$manifest_path" || { _cleanup_pack_stage; return 1; }
 
@@ -732,6 +762,7 @@ cmd_pack() {
         --argjson shared "$shared_runtime" \
         --argjson dependencies "$dependencies_json" \
         --argjson perms "$permissions_json" \
+        --argjson provenance "$provenance_json" \
         '{
             format_version: $fv,
             id: $id,
@@ -746,7 +777,7 @@ cmd_pack() {
             dependencies: $dependencies,
             shared: $shared,
             permissions: $perms
-        }' > "$build_stage/meta/manifest.json" || {
+        } + (if $provenance == null then {} else {provenance: $provenance} end)' > "$build_stage/meta/manifest.json" || {
             error "Failed to write Schema v5 manifest."
             _cleanup_pack_stage
             return 1
@@ -806,5 +837,8 @@ cmd_inspect() {
         return 1
     }
     manifest_validate_json "$manifest" >/dev/null || return 1
+    if jq -e 'has("provenance")' <<< "$manifest" >/dev/null 2>&1; then
+        warn "Converted package provenance: $(jq -r '"\(.converter) from \(.source) (upstream sha256 \(.upstream_sha256))"' <<< "$manifest")"
+    fi
     printf '%s\n' "$manifest" | jq .
 }

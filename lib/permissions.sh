@@ -453,7 +453,7 @@ _ulpm_permissions_describe() {
 }
 
 _ulpm_consent_text() {
-    local app_id="${1:-}" requested="${2:-}" profile="${3:-}" publisher="${4:-}" mode="${5:-app}"
+    local app_id="${1:-}" requested="${2:-}" profile="${3:-}" publisher="${4:-}" mode="${5:-app}" provenance="${6:-}"
     local dl_mode dl_target=""
     dl_mode="$(jq -r '.filesystem.downloads // "none"' <<< "$requested" 2>/dev/null || printf 'none')"
     if [[ "$dl_mode" != "none" ]] && declare -F resolve_host_downloads_dir >/dev/null 2>&1; then
@@ -469,15 +469,18 @@ _ulpm_consent_text() {
     if [[ "$mode" == "rootfs" ]]; then
         printf '  execution mode: rootfs (host-root namespace; filesystem.home and manifest custom binds are not applied)\n'
     fi
+    if [[ -n "$provenance" ]]; then
+        printf '  package provenance (converted, not first-party): %s\n' "$(printf '%s' "$provenance" | cat -v)"
+    fi
     printf 'Grant these permissions? [y/N] '
 }
 
 # Ask the user to grant the requested permissions. Only an interactive
 # terminal gets a prompt; everything else declines (least privilege).
 _ulpm_consent_ask() {
-    local app_id="${1:-}" requested="${2:-}" profile="${3:-}" publisher="${4:-}" mode="${5:-app}" tty=/dev/tty answer
+    local app_id="${1:-}" requested="${2:-}" profile="${3:-}" publisher="${4:-}" mode="${5:-app}" provenance="${6:-}" tty=/dev/tty answer
     [[ -t 0 && -r "$tty" ]] || return 1
-    _ulpm_consent_text "$app_id" "$requested" "$profile" "$publisher" "$mode" > "$tty"
+    _ulpm_consent_text "$app_id" "$requested" "$profile" "$publisher" "$mode" "$provenance" > "$tty"
     IFS= read -r answer < "$tty" || return 1
     case "${answer,,}" in
         y|yes|o|oui) return 0 ;;
@@ -488,12 +491,12 @@ _ulpm_consent_ask() {
 # Resolve the granted set for a run: valid stored consent, else an interactive
 # prompt, else least privilege. Never grants implicitly.
 _ulpm_consent_resolve() {
-    local app_id="${1:-}" requested="${2:-}" publisher="${3:-unknown}" profile="${4:-}" mode="${5:-app}" granted
+    local app_id="${1:-}" requested="${2:-}" publisher="${3:-unknown}" profile="${4:-}" mode="${5:-app}" provenance="${6:-}" granted
     if granted="$(_ulpm_consent_load "$app_id" "$requested" "$publisher")"; then
         printf '%s\n' "$granted"
         return 0
     fi
-    if _ulpm_consent_ask "$app_id" "$requested" "$profile" "$publisher" "$mode"; then
+    if _ulpm_consent_ask "$app_id" "$requested" "$profile" "$publisher" "$mode" "$provenance"; then
         _ulpm_consent_write "$app_id" "$requested" "$publisher" "$profile" || return 1
         printf '%s\n' "$requested"
         return 0

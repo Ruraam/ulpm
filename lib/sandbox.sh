@@ -1105,10 +1105,14 @@ lpk_run_isolated() {
         return 1
     fi
 
+    local provenance_note=""
+    if jq -e 'has("provenance")' <<< "$effective_json" >/dev/null 2>&1; then
+        provenance_note="$(jq -r '"\(.converter) from \(.source) (upstream sha256 \(.upstream_sha256))"' <<< "$effective_json" 2>/dev/null || true)"
+    fi
     local rootfs_mode=0 consent_mode="app"
     lpk_is_rootfs "$mnt_dir" "$manifest_raw" && rootfs_mode=1
     (( rootfs_mode )) && consent_mode="rootfs"
-    granted_json="$(_ulpm_consent_resolve "$app_id" "$requested_json" "${publisher_fp:-unknown}" "$profile_name" "$consent_mode")" || {
+    granted_json="$(_ulpm_consent_resolve "$app_id" "$requested_json" "${publisher_fp:-unknown}" "$profile_name" "$consent_mode" "$provenance_note")" || {
         error "Could not resolve consented permissions for '$app_id'."
         _cleanup_sandbox_instance
         trap - EXIT
