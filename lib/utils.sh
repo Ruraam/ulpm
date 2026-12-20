@@ -214,6 +214,12 @@ is_safe_app_name() {
         && "$v" != -* && "$v" != *$'\n'* && "$v" != *$'\r'* && "$v" != *$'\t'* ]]
 }
 
+_ulpm_valid_runtime_component() {
+    local v="${1:-}"
+    [[ -n "$v" && "$v" != "." && "$v" != ".." && "$v" != */* && "$v" != *..* ]] || return 1
+    [[ "$v" =~ ^[A-Za-z0-9_][A-Za-z0-9._+-]*$ ]]
+}
+
 _ulpm_valid_bind_dest() {
     local dest="$1"
     [[ "$dest" == /* && "$dest" != / ]] || return 1

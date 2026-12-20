@@ -44,11 +44,24 @@ _ulpm_permissions_normalize() {
         ($dbus.session // {}) as $sess |
         ($p.ipc // {}) as $ipc |
         ($fs.custom // []) as $custom |
-        if ($custom | type) != "array" then error("permissions.filesystem.custom must be an array")
+        ($p | keys - ["network","gpu","audio","gui","filesystem","devices","dbus","ipc"]) as $extra_p |
+        ($fs | keys - ["home","downloads","removable","custom"]) as $extra_fs |
+        ($dev | keys - ["dri","input","hidraw","usb","kvm","framebuffer"]) as $extra_dev |
+        ($dbus | keys - ["session","system"]) as $extra_dbus |
+        ($sess | keys - ["talk","own"]) as $extra_sess |
+        ($ipc | keys - ["shared_memory"]) as $extra_ipc |
+        if ($extra_p | length) > 0 then error("permissions: unknown field(s): " + ($extra_p | join(", ")))
+        elif ($extra_fs | length) > 0 then error("permissions.filesystem: unknown field(s): " + ($extra_fs | join(", ")))
+        elif ($extra_dev | length) > 0 then error("permissions.devices: unknown field(s): " + ($extra_dev | join(", ")))
+        elif ($extra_dbus | length) > 0 then error("permissions.dbus: unknown field(s): " + ($extra_dbus | join(", ")))
+        elif ($extra_sess | length) > 0 then error("permissions.dbus.session: unknown field(s): " + ($extra_sess | join(", ")))
+        elif ($extra_ipc | length) > 0 then error("permissions.ipc: unknown field(s): " + ($extra_ipc | join(", ")))
+        elif ($custom | type) != "array" then error("permissions.filesystem.custom must be an array")
         elif ($custom | any(.[]; (type != "object")
                 or ((.path | type) != "string")
-                or ((.mode | type) != "string"))) then
-            error("permissions.filesystem.custom entries need string path and mode")
+                or ((.mode | type) != "string")
+                or ((keys - ["path","mode"]) | length) > 0)) then
+            error("permissions.filesystem.custom entries accept only string path and mode")
         else
         {
           network: boolval($p.network; (if $p0 == null then ($m.network // false) else false end); "permissions.network"),

@@ -600,6 +600,30 @@ cmd_transaction() {
         else
             manifest_raw="$(unsquashfs -cat "$pkg" meta/manifest.json 2>/dev/null || unsquashfs -cat "$pkg" lpk.json 2>/dev/null || true)"
         fi
+        if ! manifest_validate_json "$manifest_raw" >/dev/null; then
+            rm -rf -- "$work" "$snap"
+            release_lock
+            error "Signed package '$id' has an invalid manifest."
+            return 1
+        fi
+        local manifest_name manifest_arch entry_name entry_arch
+        manifest_name="$(jq -r '.name // empty' <<< "$manifest_raw")"
+        manifest_arch="$(jq -r '.arch // "all"' <<< "$manifest_raw")"
+        entry_name="$(jq -r '.name // empty' <<< "$entry")"
+        entry_arch="$(jq -r '.arch // empty' <<< "$entry")"
+        if [[ -n "$entry_name" && "$manifest_name" != "$entry_name" ]]; then
+            rm -rf -- "$work" "$snap"
+            release_lock
+            error "Signed package name '$manifest_name' does not match the resolved plan ('$entry_name') for '$id'."
+            return 1
+        fi
+        if [[ -n "$entry_arch" && \
+              "$(normalize_arch_name "$manifest_arch")" != "$(normalize_arch_name "$entry_arch")" ]]; then
+            rm -rf -- "$work" "$snap"
+            release_lock
+            error "Signed package architecture '$manifest_arch' does not match the resolved plan ('$entry_arch') for '$id'."
+            return 1
+        fi
         manifest_id="$(jq -r '.id // empty' <<< "$manifest_raw" 2>/dev/null || true)"
         manifest_version="$(jq -r '.version // empty' <<< "$manifest_raw" 2>/dev/null || true)"
 
