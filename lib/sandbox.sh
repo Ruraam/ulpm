@@ -189,11 +189,6 @@ _ulpm_private_verified_copy() {
 }
 
 # Runtime ids, versions and ABI names are single path components only.
-_ulpm_valid_runtime_component() {
-    local v="${1:-}"
-    [[ -n "$v" && "$v" != "." && "$v" != ".." && "$v" != */* && "$v" != *..* ]] || return 1
-    [[ "$v" =~ ^[A-Za-z0-9_][A-Za-z0-9._+-]*$ ]]
-}
 
 # 0 = app_id is installed and the package signer matches its pinned publisher
 # 1 = app_id is not installed (caller must use ephemeral data)
@@ -367,16 +362,17 @@ _ulpm_bind_gui_sockets() {
 # Read .launch.mode / .launch.session_cmd from manifest if ULPM_SESSION_*
 # are not already set (env or CLI). Idempotent, no-op if manifest absent.
 _ulpm_resolve_session_context() {
-    local manifest_file="${1:-}"
-    if [[ -z "${ULPM_SESSION_MODE:-}" && -f "$manifest_file" ]]; then
+    local manifest_json="${1:-}"
+    [[ -n "$manifest_json" ]] || return 0
+    if [[ -z "${ULPM_SESSION_MODE:-}" ]]; then
         local _mode
-        _mode="$(jq -r '.launch.mode // .session.mode // empty' "$manifest_file" 2>/dev/null || true)"
+        _mode="$(jq -r '.launch.mode // .session.mode // empty' <<< "$manifest_json" 2>/dev/null || true)"
         [[ -n "$_mode" ]] && export ULPM_SESSION_MODE="$_mode"
     fi
-    if [[ -z "${ULPM_SESSION_CMD:-}" && -f "$manifest_file" ]]; then
+    if [[ -z "${ULPM_SESSION_CMD:-}" ]]; then
         local _cmd
         _cmd="$(jq -r '.launch.session_cmd // empty
-                        | if type == "array" then join(" ") else . end' "$manifest_file" 2>/dev/null || true)"
+                        | if type == "array" then join(" ") else . end' <<< "$manifest_json" 2>/dev/null || true)"
         [[ -n "$_cmd" ]] && export ULPM_SESSION_CMD="$_cmd"
     fi
 }
@@ -461,11 +457,11 @@ resolve_shared_runtime() {
 
 lpk_is_rootfs() {
     local mount_dir="$1"
-    local manifest="${2:-}"
+    local manifest_json="${2:-}"
 
-    if [[ -f "$manifest" ]]; then
+    if [[ -n "$manifest_json" ]]; then
         local is_rootfs
-        is_rootfs="$(jq -r '.type // .kind // empty' "$manifest" 2>/dev/null || true)"
+        is_rootfs="$(jq -r '.type // .kind // empty' <<< "$manifest_json" 2>/dev/null || true)"
         if [[ "$is_rootfs" =~ ^(rootfs|distro|os)$ ]]; then
             return 0
         fi
@@ -995,15 +991,32 @@ lpk_run_isolated() {
         return 1
     fi
 
+    local manifest_raw=""
+    if [[ -n "$manifest_file" ]]; then
+        manifest_raw="$(cat -- "$manifest_file")" || {
+            error "Could not read package manifest: $manifest_file"
+            _cleanup_sandbox_instance
+            trap - EXIT
+            return 1
+        }
+        manifest_validate_json "$manifest_raw" >/dev/null || {
+            _cleanup_sandbox_instance
+            trap - EXIT
+            return 1
+        }
+    fi
+
     local app_id
     app_id="app_$(basename -- "$target" .lpk)"
 
-    if [[ -n "$manifest_file" ]]; then
+    if [[ -n "$manifest_raw" ]]; then
         local raw_id
-        raw_id="$(jq -r '.id // .name // empty' "$manifest_file" 2>/dev/null || true)"
+        raw_id="$(jq -r '.id // .name // empty' <<< "$manifest_raw" 2>/dev/null || true)"
         if [[ -n "$raw_id" ]]; then
             if ! is_safe_app_id "$raw_id"; then
                 error "Refusing to run: unsafe application id in manifest: '$raw_id'"
+                _cleanup_sandbox_instance
+                trap - EXIT
                 return 1
             fi
             app_id="$raw_id"
@@ -1011,24 +1024,37 @@ lpk_run_isolated() {
     fi
 
     local package_arch
-    package_arch="$(jq -r '.arch // "all"' "$manifest_file" 2>/dev/null || printf 'all')"
+    package_arch="$(jq -r '.arch // "all"' <<< "$manifest_raw" 2>/dev/null || printf 'all')"
     if ! is_arch_compatible "$package_arch"; then
         error "Package architecture '$package_arch' is incompatible with host '$(detect_arch)'."
+        _cleanup_sandbox_instance
+        trap - EXIT
         return 1
     fi
 
     # [ULPM v6.1] Load session mode from manifest if not already set (CLI/env)
-    _ulpm_resolve_session_context "$manifest_file"
+    _ulpm_resolve_session_context "$manifest_raw"
     if [[ -n "${ULPM_SESSION_MODE:-}" ]]; then
         log "Session mode: $ULPM_SESSION_MODE${ULPM_SESSION_CMD:+ (cmd: $ULPM_SESSION_CMD)}"
     fi
 
-    local effective_json="{}"
-    if declare -F manifest_resolve_effective >/dev/null 2>&1; then
-        effective_json="$(manifest_resolve_effective "$manifest_file" "$app_id")"
-    elif [[ -n "$manifest_file" ]]; then
-        effective_json="$(cat "$manifest_file")"
+    local manifest_base="$manifest_raw"
+    [[ -n "$manifest_base" ]] || manifest_base='{}'
+    local effective_json="$manifest_base"
+    local override_file="${ULPM_OVERRIDES_DIR:-${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}/overrides}/${app_id}.json"
+    if [[ -f "$override_file" && ! -L "$override_file" ]]; then
+        effective_json="$(jq -s '.[0] * .[1]' <(printf '%s' "$manifest_base") "$override_file" 2>/dev/null)" || {
+            error "Invalid permission override: $override_file"
+            _cleanup_sandbox_instance
+            trap - EXIT
+            return 1
+        }
     fi
+    manifest_validate_json "$effective_json" >/dev/null || {
+        _cleanup_sandbox_instance
+        trap - EXIT
+        return 1
+    }
 
     local exec_bin is_chromium
     local req_runtime req_abi
@@ -1151,7 +1177,7 @@ lpk_run_isolated() {
     }
     export ULPM_SANDBOX_APP_DATA_DIR="$app_data_dir"
 
-    if lpk_is_rootfs "$mnt_dir" "$manifest_file"; then
+    if lpk_is_rootfs "$mnt_dir" "$manifest_raw"; then
         local rootfs_rc=0
         lpk_run_rootfs "$mnt_dir" "$app_id" "$exec_bin" "$cli_force_offline" "$(jq -r '.network' <<< "$granted_json")" \
             "$cli_no_gpu" "$cli_no_audio" "$cli_no_gui" "$cli_no_input" custom_binds "$granted_json" "$strict_flag" "$@" || rootfs_rc=$?

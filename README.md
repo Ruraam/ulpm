@@ -472,7 +472,7 @@ The test suite requires `bash`, `openssl`, `jq`, `mksquashfs` and `unsquashfs`:
 bash tests/run.sh
 ```
 
-CI runs `bash -n`, `shellcheck -x` and the test suite on every push and pull request.
+CI runs `bash -n`, `shellcheck -x`, `make check` and the test suite on every push and pull request.
 
 ## 📄 License
 This project is licensed under the [GPLv3 License](LICENSE).

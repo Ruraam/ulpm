@@ -659,7 +659,7 @@ trap 'exit 143' TERM
 # ------------------------------------------------------------
 
 MODULES=(
-    "utils.sh" "crypto.sh" "permissions.sh" "sandbox.sh" "pack.sh" "deb.sh"
+    "utils.sh" "crypto.sh" "permissions.sh" "manifest.sh" "sandbox.sh" "pack.sh" "deb.sh"
     "run.sh" "stream.sh" "manage.sh" "repo.sh" "deps.sh" "transaction.sh"
 )
 

@@ -19,6 +19,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y shellcheck
           shellcheck -x bin/ulpm bin/ulrm lib/*.sh install.sh tests/*.sh
+      - name: make check
+        run: make check
 
   tests:
     runs-on: ubuntu-latest
@@ -29,4 +31,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bubblewrap openssl jq squashfs-tools
       - name: Run test suite
+        env:
+          ULPM_REQUIRE_ALL_TESTS: "1"
         run: bash tests/run.sh

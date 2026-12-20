@@ -39,13 +39,17 @@ _safe_managed_dir() {
 }
 
 _get_pkg_manifest() {
-    local lpk_file="$1"
+    local lpk_file="$1" raw
     if declare -F read_package_manifest >/dev/null 2>&1; then
-        read_package_manifest "$lpk_file"
+        raw="$(read_package_manifest "$lpk_file")" || return 1
     else
-        unsquashfs -cat "$lpk_file" meta/manifest.json 2>/dev/null || \
-        unsquashfs -cat "$lpk_file" lpk.json 2>/dev/null || return 1
+        raw="$(unsquashfs -cat "$lpk_file" meta/manifest.json 2>/dev/null || \
+               unsquashfs -cat "$lpk_file" lpk.json 2>/dev/null)" || return 1
     fi
+    if declare -F manifest_validate_json >/dev/null 2>&1; then
+        manifest_validate_json "$raw" >/dev/null || return 1
+    fi
+    printf '%s\n' "$raw"
 }
 
 _db_get_publisher_fingerprint() {

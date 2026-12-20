@@ -15,44 +15,11 @@ _ulpm_pack_permissions() {
 
 validate_manifest() {
     local manifest="${1:-}"
-    local max_version="${ULPM_FORMAT_VERSION:-5}"
-
-    if [[ -z "$manifest" || ! -f "$manifest" ]]; then
+    [[ -n "$manifest" && -f "$manifest" ]] || {
         error "Manifest file does not exist: ${manifest:-<empty>}"
         return 1
-    fi
-    if ! [[ "$max_version" =~ ^[0-9]+$ ]] || (( max_version < 1 )); then
-        error "ULPM_FORMAT_VERSION must be a positive integer."
-        return 1
-    fi
-
-    if ! jq -e --argjson max_version "$max_version" '
-        . as $m |
-        type == "object" and
-        ((.format_version // 1) | type == "number" and . >= 1 and . <= $max_version and floor == .) and
-        ((.name // .id) | type == "string" and length > 0 and length <= 128) and
-        (if has("id") then (.id | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._-]*$") and (contains("..") | not)) else true end) and
-        (if has("name") then (.name | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._-]*$")) else true end) and
-        (if has("exec") then (
-            .exec as $e |
-            ($e | type == "string" and length > 0) and
-            (
-                if $e | startswith("/") then
-                    # [ULPM v6.1] Absolute exec allowed ONLY for rootfs
-                    ($e | split("/") | .[1:] | all(. != "" and . != "..")) and
-                    ($m.type // $m.kind // "" | test("^(rootfs|os|distro)$"))
-                else
-                    ($e | split("/") | all(. != "" and . != ".."))
-                end
-            )
-        ) else true end) and
-        (if has("arch") then (.arch | type == "string" and test("^(x86_64|amd64|i386|i686|aarch64|arm64|armv7l|armv7|armhf|riscv64|ppc64le|s390x|loongarch64|mips64|mips|sparc64|all|any|noarch)$"; "i")) else true end) and
-        (if has("permissions") then (.permissions | type == "object") else true end)
-    ' "$manifest" >/dev/null 2>&1; then
-        error "Manifest validation failed for: $manifest"
-        return 1
-    fi
-    return 0
+    }
+    manifest_validate_file "$manifest" >/dev/null
 }
 
 bundle_elf_libraries() {
@@ -784,5 +751,6 @@ cmd_inspect() {
         return 1
     }
     jq -e 'type == "object"' <<< "$manifest" >/dev/null 2>&1 || { error 'Invalid package manifest.'; return 1; }
+    manifest_validate_json "$manifest" >/dev/null || return 1
     printf '%s\n' "$manifest" | jq .
 }

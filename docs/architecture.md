@@ -10,6 +10,7 @@ bin/ulrm            Standalone repository manager
 lib/utils.sh        Paths, locking, versions, manifests, DB, GitHub, doctor
 lib/crypto.sh       Ed25519 keys, signing, trust, repositories crypto
 lib/permissions.sh  Permission normalization, compatibility profiles, consent records
+lib/manifest.sh     Authoritative manifest schema validation
 lib/sandbox.sh      Bubblewrap sandbox, permission enforcement, D-Bus, rootfs mode
 lib/pack.sh         LPK creation, source detection, library bundling
 lib/deb.sh          Debian/APT/AppImage conversion
@@ -26,7 +27,7 @@ tests/run.sh        Integration test suite
 Modules are sourced in strict dependency order:
 
 ```text
-utils crypto permissions sandbox pack deb run stream manage repo deps transaction
+utils crypto permissions manifest sandbox pack deb run stream manage repo deps transaction
 ```
 
 Each module defines `cmd_*` functions; `bin/ulpm` maps command names to them with `_dispatch`. Unknown command functions fail fast with an explicit error.

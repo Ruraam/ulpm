@@ -124,7 +124,7 @@ if (( _no_state_init == 0 )); then
 fi
 
 # Load modules in strict dependency order.
-for mod in utils crypto permissions sandbox pack deb run stream manage repo deps transaction; do
+for mod in utils crypto permissions manifest sandbox pack deb run stream manage repo deps transaction; do
     module="$ULPM_LIB_DIR/$mod.sh"
     if [[ ! -f "$module" && -f "$ULPM_LIB_DIR/${mod}" ]]; then
         module="$ULPM_LIB_DIR/${mod}"

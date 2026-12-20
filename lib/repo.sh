@@ -282,16 +282,19 @@ _repo_verify_index() {
             (.id | type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9._-]*$") and (contains("..") | not)) and
             (.name | type == "string" and length > 0 and (length <= 256)) and
             (.version | type == "string" and length > 0 and (length <= 128)) and
-            (.arch | type == "string" and test("^(x86_64|amd64|aarch64|arm64|armhf|armv7l|armv7|i386|i686|riscv64|ppc64le|s390x|loongarch64|all|any)$")) and
+            (.arch | type == "string" and test("^(x86_64|amd64|x86-64|x64|i386|i486|i586|i686|x86|aarch64|arm64|arm-64|armv8|armv7|armv7l|armhf|arm32|riscv64|ppc64le|s390x|loongarch64|mips64|mips|sparc64|all|any|noarch|no-arch|universal)$"; "i")) and
             (.file | type == "string" and test("^[A-Za-z0-9._+-]+\\.lpk$") and (contains("..") | not)) and
             (.sha256 | test("^[0-9a-f]{64}$")) and
+            ((.type // "app") | type == "string" and test("^(app|rootfs|distro|os)$")) and
             ((.dependencies // []) | type == "array") and
             ((.runtime // null) | type == "string" or type == "null") and
             ((.runtime_abi // null) | type == "string" or type == "null") and
             ((.abi // null) | type == "string" or type == "null") and
+            ((keys - ["id","name","version","arch","file","sha256","description","type","dependencies","runtime","runtime_abi","abi"]) | length == 0) and
             all((.dependencies // [])[];
-                (type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9._-]*$") and (contains("..") | not)) or
+                (type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9._-]*(\\(?(>=|<=|==|=|>|<)[A-Za-z0-9.+_~-]+\\)?)?$") and (contains("..") | not)) or
                 (type == "object" and
+                    (keys - ["id","version"] | length == 0) and
                     (.id | type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9._-]*$") and (contains("..") | not)) and
                     ((.version // "") | type == "string")
                 )
@@ -343,20 +346,32 @@ repo_build_and_sign_index() {
         else
             manifest="$(unsquashfs -cat "$pkg" meta/manifest.json 2>/dev/null || unsquashfs -cat "$pkg" lpk.json 2>/dev/null || true)"
         fi
-        if [[ -z "$manifest" ]] || ! jq -e 'type == "object"' <<< "$manifest" >/dev/null 2>&1; then
-            warn "Skipping invalid LPK: $(basename "$pkg")"
+        if [[ -z "$manifest" ]]; then
+            warn "Skipping unreadable LPK: $(basename "$pkg")"
             continue
+        fi
+        if ! manifest_validate_json "$manifest" >/dev/null; then
+            warn "Skipping LPK with an invalid manifest: $(basename "$pkg")"
+            continue
+        fi
+        if declare -F verify_package >/dev/null 2>&1; then
+            if ! verify_package "$pkg" >/dev/null 2>&1; then
+                warn "Skipping LPK without a valid, trusted signature: $(basename "$pkg")"
+                continue
+            fi
         fi
 
         id="$(jq -r '.id // empty' <<< "$manifest")"
         name="$(jq -r '.name // empty' <<< "$manifest")"
         version="$(jq -r '.version // "1.0.0"' <<< "$manifest")"
-        arch="$(jq -r '.arch // "all"' <<< "$manifest")"
+        arch="$(normalize_arch_name "$(jq -r '.arch // "all"' <<< "$manifest")")"
         desc="$(jq -r '.description // ""' <<< "$manifest")"
         deps="$(jq -c '.dependencies // []' <<< "$manifest")"
         runtime="$(jq -r '.runtime // ""' <<< "$manifest")"
         runtime_abi="$(jq -r '.runtime_abi // ""' <<< "$manifest")"
         abi="$(jq -r '.abi // ""' <<< "$manifest")"
+        local pkg_type
+        pkg_type="$(jq -r '.type // .kind // "app"' <<< "$manifest")"
 
         if declare -F is_safe_app_id >/dev/null 2>&1; then
             if ! is_safe_app_id "$id" || [[ -z "$name" ]]; then
@@ -374,10 +389,11 @@ repo_build_and_sign_index() {
             --arg arch "$arch" --arg file "$file" --arg sha256 "$hash" \
             --arg description "$desc" --argjson dependencies "$deps" \
             --arg runtime "$runtime" --arg runtime_abi "$runtime_abi" \
-            --arg abi "$abi" \
+            --arg abi "$abi" --arg type "$pkg_type" \
             '. + [{
                 id: $id, name: $name, version: $version, arch: $arch,
                 file: $file, sha256: $sha256, description: $description,
+                type: $type,
                 dependencies: $dependencies,
                 runtime: (if $runtime == "" then null else $runtime end),
                 runtime_abi: (if $runtime_abi == "" then null else $runtime_abi end),

@@ -51,10 +51,11 @@ cd ulpm
 
 ```bash
 bash tests/run.sh
+make check
 shellcheck -x bin/ulpm bin/ulrm lib/*.sh install.sh tests/*.sh
 ```
 
-The test suite must pass and ShellCheck must be clean before review. CI runs both on every push and pull request.
+The test suite must pass and ShellCheck must be clean before review. CI runs all of them on every push and pull request.
 
 See [docs/development.md](docs/development.md) for architecture, conventions, test helpers and the release checklist.
 

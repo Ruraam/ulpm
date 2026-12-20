@@ -4,17 +4,20 @@ PREFIX     ?= /usr/local
 DESTDIR    ?=
 SCRIPTS    := bin/ulpm bin/ulrm install.sh $(wildcard lib/*.sh)
 
-.PHONY: all help check lint syntax whitespace test install uninstall
+.PHONY: all help check ci lint syntax whitespace test install uninstall
 
 all: help
 
 help:
 	@echo "make check      Run syntax + whitespace guard + shellcheck"
+	@echo "make ci         Run check and the test suite"
 	@echo "make test       Run test suite (tests/run.sh or bats)"
 	@echo "make install    Install to \$$(PREFIX) (default /usr/local); honours DESTDIR"
 	@echo "make uninstall  Remove what 'make install' installed"
 
-check: syntax whitespace ci
+check: syntax whitespace lint
+
+ci: check test
 
 syntax:
 	@for f in $(SCRIPTS); do bash -n "$$f" || exit 1; done; echo "bash -n: OK"
