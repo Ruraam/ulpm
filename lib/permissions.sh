@@ -168,7 +168,11 @@ _ulpm_permissions_hash() {
 # ------------------------------------------------------------------------------
 
 _ulpm_sensitive_paths() {
-    local home="${HOME:-}" cfg="${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}"
+    local home="${HOME:-}"
+    local cfg="${ULPM_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/ulpm}"
+    local data="${ULPM_DATA_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/ulpm}"
+    local cache="${ULPM_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/ulpm}"
+    local state="${ULPM_STATE_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/ulpm}"
     printf '%s\n' \
         "$home/.ssh" \
         "$home/.gnupg" \
@@ -178,6 +182,19 @@ _ulpm_sensitive_paths() {
         "$home/.config/gh" \
         "$cfg" \
         "$home/.config/ulpm" \
+        "$data" \
+        "${ULPM_APPS_DIR:-$data/apps}" \
+        "${ULPM_RUNTIMES_DIR:-$data/runtimes}" \
+        "${ULPM_KEYS_DIR:-$cfg/keys}" \
+        "${ULPM_OVERRIDES_DIR:-$cfg/overrides}" \
+        "${ULPM_CONSENTS_DIR:-$cfg/consents}" \
+        "${ULPM_DB:-$data/installed.db}" \
+        "$cache" \
+        "$state" \
+        "$home/.var/app" \
+        "$home/.local/share/keyrings" \
+        "$home/.config/keyrings" \
+        "$home/.gnome2/keyrings" \
         "$home/.mozilla" \
         "$home/.config/google-chrome" \
         "$home/.config/chromium" \
@@ -195,7 +212,7 @@ _ulpm_path_is_sensitive() {
     while IFS= read -r sensitive; do
         [[ -n "$sensitive" ]] || continue
         real_s="$(realpath -m -- "$sensitive" 2>/dev/null || printf '%s' "$sensitive")"
-        if [[ "$real" == "$real_s" || "$real_s" == "$real"/* ]]; then
+        if [[ "$real" == "$real_s" || "$real_s" == "$real"/* || "$real" == "$real_s"/* ]]; then
             return 0
         fi
     done < <(_ulpm_sensitive_paths)
@@ -208,6 +225,11 @@ _ulpm_resolve_bind_source() {
     local src="${1:-}" real
     [[ -n "$src" && -e "$src" ]] || return 1
     real="$(realpath -e -- "$src" 2>/dev/null)" || return 1
+    case "$real" in
+        /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*)
+            return 2
+            ;;
+    esac
     if _ulpm_path_is_sensitive "$real"; then
         return 2
     fi
@@ -427,10 +449,18 @@ _ulpm_permissions_describe() {
 # terminal gets a prompt; everything else declines (least privilege).
 _ulpm_consent_ask() {
     local app_id="${1:-}" requested="${2:-}" profile="${3:-}" tty=/dev/tty answer
+    local dl_mode dl_target=""
     [[ -t 0 && -r "$tty" ]] || return 1
+    dl_mode="$(jq -r '.filesystem.downloads // "none"' <<< "$requested" 2>/dev/null || printf 'none')"
+    if [[ "$dl_mode" != "none" ]] && declare -F resolve_host_downloads_dir >/dev/null 2>&1; then
+        dl_target="$(resolve_host_downloads_dir 2>/dev/null || true)"
+    fi
     {
         printf '\n[ulpm] Permissions requested by %s:\n' "$app_id"
         _ulpm_permissions_describe "$requested"
+        if [[ "$dl_mode" != "none" ]]; then
+            printf '  downloads (%s) resolved target: %s\n' "$dl_mode" "${dl_target:-<unavailable or refused>}"
+        fi
         [[ -n "$profile" ]] && printf '  explicit compatibility profile: %s\n' "$profile"
         printf 'Grant these permissions? [y/N] '
     } > "$tty"

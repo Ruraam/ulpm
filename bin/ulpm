@@ -179,6 +179,7 @@ Application & Package Management:
   list, -l                                     List installed applications and package sizes
   info <app-id|name>                           Show detailed package manifest metadata
   inspect <package.lpk>                        Inspect package manifest, trailer and signature
+  verify <package.lpk>                         Check that a package signature is valid AND trusted
 
 Execution & Sandbox:
   run [flags] <target> [-- args...]            Run an application in a hardened Bubblewrap sandbox
@@ -294,6 +295,7 @@ main() {
         search|-s)        _dispatch cmd_search search "$@" ;;
         list|-l|ls)       _dispatch cmd_list list "$@" ;;
         inspect)          _dispatch cmd_inspect inspect "$@" ;;
+        verify)           _dispatch cmd_verify verify "$@" ;;
         info)             _dispatch cmd_info info "$@" ;;
         clean)            _dispatch cmd_clean clean "$@" ;;
         integrate)        _dispatch cmd_integrate integrate "$@" ;;

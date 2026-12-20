@@ -224,7 +224,10 @@ _ulpm_valid_bind_dest() {
     local dest="$1"
     [[ "$dest" == /* && "$dest" != / ]] || return 1
     case "$dest" in
-        /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*)
+        /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|\
+        /etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|\
+        /lib|/lib/*|/lib32|/lib32/*|/lib64|/lib64/*|\
+        /boot|/boot/*|/var|/var/*|/root|/root/*|/opt|/opt/*)
             return 1
             ;;
     esac

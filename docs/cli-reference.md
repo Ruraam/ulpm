@@ -138,6 +138,14 @@ Reports the signature status:
 - `signature valid, publisher key not trusted`
 - invalid or unreadable
 
+### `verify`
+
+```bash
+ulpm verify <package.lpk>
+```
+
+Returns exit code 0 only when the package signature is **valid and the publisher key is trusted**. Unsigned packages, valid-but-untrusted signatures and invalid signatures all return non-zero. It prints no manifest, so callers such as `ulrm` cannot be fooled by manifest text.
+
 Then prints the embedded manifest.
 
 ## Execution and sandbox

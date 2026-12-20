@@ -542,7 +542,7 @@ cmd_repo() {
             for f in "${configs[@]}"; do
                 name="$(basename -- "$f" .json)"
                 url="$(jq -r '.url // "?"' "$f" 2>/dev/null || printf '?')"
-                enabled="$(jq -r '.enabled // true' "$f" 2>/dev/null || printf false)"
+                enabled="$(jq -r 'if has("enabled") then .enabled else true end' "$f" 2>/dev/null || printf false)"
                 printf '%-18s %-8s %s\n' "$name" "$([[ "$enabled" == true ]] && printf enabled || printf disabled)" "$url"
             done
             ;;
@@ -700,7 +700,7 @@ cmd_repo() {
             local failures=0 updated=0
             for f in "${configs[@]}"; do
                 name="$(basename -- "$f" .json)"
-                [[ "$(jq -r '.enabled // true' "$f" 2>/dev/null)" == true ]] || continue
+                [[ "$(jq -r 'if has("enabled") then .enabled else true end' "$f" 2>/dev/null)" == true ]] || continue
                 url="$(jq -r '.url // empty' "$f" 2>/dev/null)"
                 cache="$(_repo_cache "$name")"
                 local cache_parent
@@ -924,7 +924,7 @@ cmd_upgrade() {
             repo="$(basename "$(dirname "$f")")"
             cfg="$(_repo_config "$repo")"
             key="$(_repo_key "$repo")"
-            [[ -f "$cfg" && -f "$key" && "$(jq -r '.enabled // true' "$cfg" 2>/dev/null)" == true ]] || continue
+            [[ -f "$cfg" && -f "$key" && "$(jq -r 'if has("enabled") then .enabled else true end' "$cfg" 2>/dev/null)" == true ]] || continue
             _repo_verify_index "$repo" "$f" "$(_repo_cache "$repo")/index.json.sig" "$key" >/dev/null 2>&1 || continue
 
             local rows
