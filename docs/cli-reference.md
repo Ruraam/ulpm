@@ -140,6 +140,8 @@ Reports the signature status:
 - `signature valid, publisher key not trusted`
 - invalid or unreadable
 
+For converted packages, `inspect` also reports the upstream source/hash, recorded Debian dependencies and maintainer scripts (which are never executed).
+
 ### `verify`
 
 ```bash

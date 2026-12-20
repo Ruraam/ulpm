@@ -838,7 +838,7 @@ cmd_inspect() {
     }
     manifest_validate_json "$manifest" >/dev/null || return 1
     if jq -e 'has("provenance")' <<< "$manifest" >/dev/null 2>&1; then
-        warn "Converted package provenance: $(jq -r '"\(.converter) from \(.source) (upstream sha256 \(.upstream_sha256))"' <<< "$manifest")"
+        while IFS= read -r _prov_line; do [[ -n "$_prov_line" ]] && warn "$_prov_line"; done < <(manifest_provenance_summary "$manifest")
     fi
     printf '%s\n' "$manifest" | jq .
 }
