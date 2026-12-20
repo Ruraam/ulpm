@@ -50,11 +50,13 @@ source "$ULPM_LIB_DIR/stream.sh"
 source "$ULPM_LIB_DIR/pack.sh"
 
 TESTS=0
+PASSED=0
 FAILURES=0
 SKIPPED=0
 
 pass() {
     TESTS=$((TESTS + 1))
+    PASSED=$((PASSED + 1))
     printf 'ok %d - %s\n' "$TESTS" "$1"
 }
 
@@ -66,8 +68,13 @@ fail() {
 
 skip() {
     TESTS=$((TESTS + 1))
-    SKIPPED=$((SKIPPED + 1))
-    printf 'ok %d - # SKIP %s\n' "$TESTS" "$1"
+    if [[ "${ULPM_REQUIRE_ALL_TESTS:-0}" == "1" ]]; then
+        FAILURES=$((FAILURES + 1))
+        printf 'not ok %d - required test could not run: %s\n' "$TESTS" "$1" >&2
+    else
+        SKIPPED=$((SKIPPED + 1))
+        printf 'skip %d - %s\n' "$TESTS" "$1"
+    fi
 }
 
 assert_true() {
@@ -90,6 +97,16 @@ assert_eq() {
         fail "$label (expected '$expected', got '$actual')"
     fi
 }
+
+_make_dry_run() {
+    make -n "$1" >/dev/null 2>&1
+}
+if command -v make >/dev/null 2>&1; then
+    assert_true "make check target resolves" _make_dry_run check
+    assert_true "make ci target resolves" _make_dry_run ci
+else
+    skip "make targets (make not installed)"
+fi
 
 # Identifier validation
 for bad_name in '' '.' '..' 'a/b' 'a|b' '-unsafe' $'a\nb'; do
@@ -1251,5 +1268,5 @@ else
     skip "end-to-end install/run tests (squashfs-tools not installed)"
 fi
 
-printf '\n%d tests, %d failure(s), %d skipped\n' "$TESTS" "$FAILURES" "$SKIPPED"
+printf '\n%d tests (%d passed), %d failure(s), %d skipped\n' "$TESTS" "$PASSED" "$FAILURES" "$SKIPPED"
 (( FAILURES == 0 ))
