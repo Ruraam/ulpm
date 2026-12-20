@@ -95,7 +95,7 @@ Resolution behavior:
 
 `deps resolve` is a planning command. Use `transaction install` or `repo install` to apply it.
 
-## Atomic transactions
+## Transactions and recovery
 
 ```bash
 ulpm transaction install [--repo <name>] <app_id> [app_id ...]
@@ -107,20 +107,44 @@ Example:
 ulpm transaction install io.lpk.firefox io.lpk.vlc io.lpk.codecs
 ```
 
+### What "atomic" means here
+
+This is **not** a single state switch. Packages are committed sequentially, so an intermediate state is visible while the transaction runs. On failure, ULPM applies a compensating rollback from a durable snapshot and verifies the restored state. Call it *sequential commit with verified compensating rollback*, not strict atomicity.
+
 ### Phases
 
 1. **Refresh**: update repository indexes unless `ULPM_SKIP_REPO_REFRESH=1`.
 2. **Resolve**: build the complete dependencies-first plan (typed entries with version, repository, file, SHA-256 and intersected constraints) and detect cycles.
-3. **Download**: fetch every package named by the plan into a transaction workspace.
+3. **Download**: fetch every package named by the plan into a cache workspace.
 4. **Verify**: check SHA-256, signature/trust, manifest ID and version against the plan entry (and its constraint), plus installation-name collisions. The index is not consulted again to re-select a package.
-5. **Snapshot**: copy the current database, affected app directories, icons, launchers and history state.
-6. **Journal**: write a durable WAL entry.
+5. **Snapshot**: copy the affected installed state into durable storage (see below) and record whether `installed.db` and the history directory existed.
+6. **Journal**: write the snapshot metadata durably, validate it, then write the WAL entry.
 7. **Commit**: install each package in order with `ULPM_TRANSACTION_ACTIVE=1`.
-8. **Finalize**: `fsync` state and remove the WAL entry.
+8. **Finalize**: make the committed state durable before removing the journal and snapshot.
 
 Permission consent is not requested inside a transaction. Packages installed by a transaction keep no consent record; their first interactive run prompts, and a non-interactive run uses least privilege.
 
-If any step fails, the snapshot is restored in reverse order. `SIGINT`, `SIGTERM` and `SIGHUP` trigger the same rollback.
+`SIGINT`, `SIGTERM` and `SIGHUP` trigger the same rollback path.
+
+### Snapshot scope
+
+The durable snapshot covers:
+
+- Affected application directories under `ULPM_APPS_DIR`
+- `installed.db`, including its **initial absence**
+- 256px and 512px icons
+- `.desktop` launchers
+- The complete history directory, including files modified or deleted during the transaction
+- Per-application consent records
+
+Publisher pinning lives in `installed.db`, so it is covered by the database snapshot.
+
+Explicitly outside this snapshot, with justification:
+
+- `~/.var/app/<app_id>` application data: installation does not modify it.
+- Permission overrides: installation does not modify them.
+- Shared runtimes: they are installed by `ulpm runtime install`, not by this transaction.
+- Repository indexes, trust stores and keys: not modified by package installation.
 
 ### `--repo`
 
@@ -134,19 +158,41 @@ ulpm transaction recover
 
 Recovery reads pending WAL entries and restores the recorded snapshot. Transactions also call recovery automatically before starting a new one.
 
+Recovery is fail-closed:
+
+- A missing, unreadable, out-of-root or corrupted snapshot/metadata is a loud error. The journal and snapshot are retained and new transactions are blocked.
+- A rollback is only reported successful after the restored files have been compared with the snapshot.
+- If rollback is interrupted, the snapshot survives and the next recovery repeats the idempotent restore.
+- Journal and snapshot are removed only after a verified restore.
+- An operator can explicitly abandon a journal (without rollback) with:
+
+```bash
+ulpm transaction abandon <journal.wal|txn-id>
+```
+
+Abandoned journals and snapshots are retained under `~/.local/state/ulpm/abandoned/` for inspection.
+
 WAL location:
 
 ```text
 ~/.local/state/ulpm/wal/
 ```
 
-Transaction workspaces:
+Durable transaction snapshots:
+
+```text
+~/.local/state/ulpm/transactions/
+```
+
+Cache workspace (downloads only, safe to clean):
 
 ```text
 ~/.cache/ulpm/transactions/
 ```
 
-A rollback failure retains the snapshot and prints its path for manual recovery.
+Old journals that still point to a snapshot under the cache directory remain recoverable while that snapshot exists. New transactions never write snapshots there.
+
+A rollback failure retains the snapshot and prints its path for manual recovery. Sync failures during snapshot, rollback or commit are errors, not silent success; if a journal removal cannot be made durable, ULPM warns and keeps the snapshot.
 
 ## Upgrade transactions
 

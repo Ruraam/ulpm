@@ -1,6 +1,6 @@
 # Security model
 
-ULPM applies defense in depth: signed packages, pinned publishers, verified repository metadata, atomic state changes and a Bubblewrap sandbox.
+ULPM applies defense in depth: signed packages, pinned publishers, verified repository metadata, durable state changes and a Bubblewrap sandbox.
 
 ## Threat model
 
@@ -123,7 +123,7 @@ An `app_id` belongs to the publisher that installed it first. `installed.db` sto
 8. Stage the package, update the database through an atomic rename, then move the old package to history.
 9. Sync data and release the lock.
 
-Failures restore the previous package and database entry. Multi-package transactions use a durable WAL and snapshot rollback.
+Failures restore the previous package and database entry. Multi-package transactions commit packages sequentially and use a durable WAL plus a verified compensating snapshot rollback; they are not a single atomic state switch. Recovery refuses to proceed when the snapshot or metadata is missing or corrupt, and only removes the journal after the restore has been verified.
 
 ## Sandbox
 
