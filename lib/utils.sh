@@ -521,6 +521,13 @@ _db_get_publisher_by_id() {
     printf '%s\n' "$fp"
 }
 
+# Prints "<id>\t<publisher fingerprint>" for an installation name.
+_db_get_entry_by_name() {
+    local db_file="${1:-}" name="${2:-}"
+    [[ -n "$name" && -f "$db_file" && ! -L "$db_file" ]] || return 1
+    awk -F'|' -v n="$name" '$2 == n { printf "%s\t%s\n", $1, $6; found = 1; exit } END { if (!found) exit 1 }' "$db_file"
+}
+
 db_remove_entry() {
     local id="${1:-}" name="${2:-}" tmp db_dir
     [[ -n "$id" && -n "$name" ]] || {

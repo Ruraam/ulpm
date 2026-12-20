@@ -84,6 +84,7 @@ Use this only after independently verifying the new key. It bypasses an importan
 An `app_id` belongs to the publisher that installed it first. `installed.db` stores the signer fingerprint, and both installation and direct execution compare it:
 
 - A different signer claiming an installed `app_id` is refused with an explicit publisher-conflict message.
+- An installation name is owned by the `app_id` and publisher that installed it first. A different `app_id` or publisher cannot claim the same name; the error names both owners. The same `app_id` and publisher can replace its own installation, and an explicit `ULPM_ALLOW_KEY_ROTATION=1` rotation remains possible.
 - Direct-run of a package whose `app_id` is not installed uses a temporary, isolated data directory that is removed on exit. It never touches `~/.var/app/<app_id>`.
 - Direct-run of an installed `app_id` uses the persistent data directory only when both the `app_id` and the signer fingerprint match.
 - An installed entry without a pinned fingerprint (legacy database) is refused for direct-run until it is reinstalled with a publisher.

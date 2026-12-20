@@ -1022,6 +1022,20 @@ printf '%s\n' 'io.lpk.legacy-id|legacy|1.0.0|1700000000|local' > "$TEST_TMP/iden
 assert_eq "legacy app without a pinned publisher is refused" "2" \
     "$(_identity_test_rc "$TEST_TMP/identity-legacy.db" io.lpk.legacy-id fp-owner)"
 
+NAME_OWNER_DB="$TEST_TMP/name-owner.db"
+printf '%s\n' 'io.lpk.owner-a|shared-name|1.0.0|1700000000|local|fp-a' > "$NAME_OWNER_DB"
+assert_true "same app_id and publisher may reuse a name" \
+    _manage_assert_name_owner "$NAME_OWNER_DB" shared-name io.lpk.owner-a fp-a
+assert_false "another app_id cannot claim a name" \
+    _manage_assert_name_owner "$NAME_OWNER_DB" shared-name io.lpk.owner-b fp-a
+assert_false "another publisher cannot claim a name" \
+    _manage_assert_name_owner "$NAME_OWNER_DB" shared-name io.lpk.owner-a fp-b
+NAME_CONFLICT="$(_manage_assert_name_owner "$NAME_OWNER_DB" shared-name io.lpk.owner-b fp-b 2>&1 || true)"
+case "$NAME_CONFLICT" in
+    *"fp-a"*"fp-b"*|*"fp-b"*"fp-a"*) pass "name conflict names both publishers" ;;
+    *) fail "name conflict names both publishers (got: ${NAME_CONFLICT//$'\n'/ })" ;;
+esac
+
 # End-to-end install: publisher pinning across an upgrade
 if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&1; then
     E2E_DIR="$TEST_TMP/e2e"
@@ -1167,12 +1181,12 @@ EOF
 
         # app_id is bound to its first publisher, including direct-run.
         _identity_lpk() {
-            local id="$1" ver="$2" out="$3" signer="$4"
-            local stage="$E2E_DIR/stage-identity-${id}-${ver}"
+            local id="$1" ver="$2" out="$3" signer="$4" name="${5:-${1##*.}}"
+            local stage="$E2E_DIR/stage-identity-${id}-${ver}-${name}"
             mkdir -p "$stage/meta" "$stage/bin"
             printf '#!/bin/sh\nexit 0\n' > "$stage/bin/demo"
             chmod 755 "$stage/bin/demo"
-            jq -n --arg id "$id" --arg name "${id##*.}" --arg ver "$ver" \
+            jq -n --arg id "$id" --arg name "$name" --arg ver "$ver" \
                 '{id:$id,name:$name,version:$ver,arch:"all",exec:"bin/demo"}' \
                 > "$stage/meta/manifest.json"
             rm -f "$out"
@@ -1235,6 +1249,20 @@ EOF
         # shellcheck disable=SC2031
         assert_eq "e2e explicit downgrade updated the database" "1.0.0" \
             "$(awk -F'|' -v id='io.lpk.downgrade-e2e' '$1==id {print $3; exit}' "$ULPM_DB")"
+
+        _identity_lpk io.lpk.owner-a 1.0.0 "$E2E_DIR/name-owner-a.lpk" e2e-k1 shared-name
+        _identity_lpk io.lpk.owner-b 1.0.0 "$E2E_DIR/name-owner-b.lpk" e2e-k2 shared-name
+        _identity_lpk io.lpk.owner-a 1.0.1 "$E2E_DIR/name-owner-a2.lpk" e2e-k1 shared-name
+        assert_true "e2e install the first owner of a name" cmd_install "$E2E_DIR/name-owner-a.lpk"
+        NAME_OUT=""; NAME_RC=0
+        NAME_OUT="$(cmd_install "$E2E_DIR/name-owner-b.lpk" 2>&1)" || NAME_RC=$?
+        assert_eq "e2e direct install refuses a name owned by another publisher" "1" "$NAME_RC"
+        case "$NAME_OUT" in
+            *"is owned by"*) pass "e2e name conflict explains the ownership" ;;
+            *) fail "e2e name conflict explains the ownership (got: ${NAME_OUT//$'\n'/ })" ;;
+        esac
+        assert_true "e2e same publisher may replace its own name" \
+            cmd_install "$E2E_DIR/name-owner-a2.lpk"
 
         # --strict is a ceiling that consent cannot widen, including rootfs.
         STRICT_STAGE="$E2E_DIR/stage-strict-rootfs"
