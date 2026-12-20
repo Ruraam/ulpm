@@ -13,6 +13,16 @@ _txn_wal_dir() {
     printf '%s/wal\n' "$base"
 }
 
+_txn_pending_recovery() {
+    local wal_dir
+    wal_dir="$(_txn_wal_dir)"
+    [[ -d "$wal_dir" ]] || return 1
+    shopt -s nullglob
+    local journals=("$wal_dir"/*.wal)
+    shopt -u nullglob
+    (( ${#journals[@]} > 0 ))
+}
+
 
 _txn_state_root() {
     local base="${ULPM_STATE_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/ulpm}"
@@ -79,6 +89,18 @@ _txn_validate_meta() {
         }
     fi
     return 0
+}
+
+_txn_sync_snapshot() {
+    local snap="${1:-}" failed=0 f d
+    [[ -n "$snap" && -d "$snap" ]] || return 1
+    while IFS= read -r -d '' f; do
+        sync_file "$f" || failed=1
+    done < <(find "$snap" -type f -print0 2>/dev/null)
+    while IFS= read -r -d '' d; do
+        sync_dir "$d" || failed=1
+    done < <(find "$snap" -type d -print0 2>/dev/null)
+    (( failed == 0 ))
 }
 
 _txn_restore_file() {
@@ -305,7 +327,7 @@ cmd_transaction_recover() {
 
 # Explicit operator action: retain the journal and snapshot under abandoned/
 # instead of pretending recovery succeeded.
-cmd_transaction_abandon() {
+_txn_abandon_locked() {
     local journal_arg="${1:-}" wal_dir j snap_path dest ts
     [[ -n "$journal_arg" ]] || { error 'Usage: ulpm transaction abandon <journal.wal|txn-id>'; return 2; }
     wal_dir="$(_txn_wal_dir)"
@@ -333,6 +355,19 @@ cmd_transaction_abandon() {
     sync_dir "$wal_dir" 2>/dev/null || warn "Could not sync journal directory after abandonment."
     warn "Transaction abandoned without rollback. Journal and snapshot retained at: $dest"
     return 0
+}
+
+cmd_transaction_abandon() {
+    local release_needed=0 rc=0
+    if [[ "${ULPM_LOCK_HELD:-0}" != 1 ]]; then
+        acquire_lock 10 || { error "Cannot acquire lock to abandon a transaction."; return 1; }
+        release_needed=1
+    fi
+    _txn_abandon_locked "$@" || rc=$?
+    if (( release_needed == 1 )); then
+        release_lock
+    fi
+    return "$rc"
 }
 
 cmd_transaction() {
@@ -741,6 +776,12 @@ cmd_transaction() {
         rm -rf -- "$work" "$snap"
         release_lock
         error 'Transaction snapshot metadata failed validation before commit.'
+        return 1
+    fi
+    if ! _txn_sync_snapshot "$snap"; then
+        rm -rf -- "$work" "$snap"
+        release_lock
+        error 'Could not make the transaction snapshot durable before journaling.'
         return 1
     fi
     if ! durable_write "$wal_file" "$snap" 600; then

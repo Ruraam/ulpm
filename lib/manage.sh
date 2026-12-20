@@ -602,6 +602,11 @@ cmd_install() {
         error "Usage: ulpm install [--repo <name>] [--reinstall] [--dry-run] [--accept-permissions] [--allow-downgrade] <package.lpk|app_id|url>"
         return 1
     }
+    if [[ "${ULPM_TRANSACTION_ACTIVE:-0}" != 1 ]] && \
+       declare -F _txn_pending_recovery >/dev/null 2>&1 && _txn_pending_recovery; then
+        error "A transaction recovery is pending. Run 'ulpm transaction recover' or 'ulpm transaction abandon <journal>' before installing."
+        return 1
+    fi
 
     # 1. Signed repository resolution if not a URL and not a local file
     if [[ ! -f "$source" && ! "$source" =~ ^https?:// && "$source" != file://* ]]; then
@@ -1206,6 +1211,10 @@ cmd_remove() {
     done
 
     [[ -n "$target" ]] || { error "Usage: ulpm remove [--purge] <app_name|app_id>"; return 1; }
+    if declare -F _txn_pending_recovery >/dev/null 2>&1 && _txn_pending_recovery; then
+        error "A transaction recovery is pending. Run 'ulpm transaction recover' or 'ulpm transaction abandon <journal>' before removing."
+        return 1
+    fi
     acquire_lock 10 || return 1
     trap 'release_lock >/dev/null 2>&1 || true' EXIT
 
