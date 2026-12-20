@@ -837,7 +837,7 @@ cmd_install() {
     if (( accept_permissions )); then
         consent_ready=1
     elif [[ "${ULPM_TRANSACTION_ACTIVE:-0}" != 1 ]] && \
-         _ulpm_consent_ask "$app_id" "$requested_json" "$profile_name"; then
+         _ulpm_consent_ask "$app_id" "$requested_json" "$profile_name" "${new_publisher_fp:-unknown}" "app"; then
         consent_ready=1
     fi
 
