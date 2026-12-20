@@ -77,7 +77,7 @@ cp -f -- "$pkg" "$dest"
 info "Copied: $(basename "$pkg")"
 
 is_signed=0
-if ulpm inspect "$dest" 2>/dev/null | grep -qiE 'Signature status: (valid|signature valid)'; then
+if ulpm verify "$dest" >/dev/null 2>&1; then
 is_signed=1
 fi
 

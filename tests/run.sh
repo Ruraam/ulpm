@@ -259,16 +259,10 @@ EOF
 chmod 755 "$ULRM_FAKE/git" "$ULRM_FAKE/rsync"
 ULRM_OK=0
 (
-    export REPO_DIR="$ULRM_REPO"
-    export PACKAGES_DIR="$ULRM_REPO/packages"
-    export KEY_NAME=release_key
-    export PUBLISH_METHOD=github
-    export GITHUB_REPO=owner/repo
-    export GITHUB_BRANCH=gh-pages
-    export GITHUB_TOKEN=supersecret
-    export ULRM_GIT_LOG
     # shellcheck disable=SC2030
-    export PATH="$ULRM_FAKE:$PATH"
+    export REPO_DIR="$ULRM_REPO" PACKAGES_DIR="$ULRM_REPO/packages" KEY_NAME=release_key \
+        PUBLISH_METHOD=github GITHUB_REPO=owner/repo GITHUB_BRANCH=gh-pages \
+        GITHUB_TOKEN=supersecret ULRM_GIT_LOG PATH="$ULRM_FAKE:$PATH"
     bash "$ROOT_DIR/bin/ulrm" publish > "$ULRM_REPO/publish.out" 2>&1
 ) && ULRM_OK=1
 assert_eq "ulrm publish completes" "1" "$ULRM_OK"
@@ -295,6 +289,21 @@ write_test_repo() {
 _plan_versions() {
     _deps_resolve_plan "$@" 2>/dev/null | jq -r '"\(.id)=\(.version)"' | sort | tr '\n' ' '
 }
+
+write_test_repo t-enabled '[
+ {"id":"app-disabled","name":"app-disabled","version":"1.0.0","arch":"all","file":"app-disabled.lpk","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dependencies":["lib-disabled"]},
+ {"id":"lib-disabled","name":"lib-disabled","version":"1.0.0","arch":"all","file":"lib-disabled-1.lpk","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+]'
+write_test_repo t-disabled '[
+ {"id":"lib-disabled","name":"lib-disabled","version":"9.0.0","arch":"all","file":"lib-disabled-9.lpk","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+]'
+jq '.enabled = false' "$ULPM_CONFIG_HOME/repos/t-disabled.json" > "$ULPM_CONFIG_HOME/repos/t-disabled.tmp" \
+    && mv -f -- "$ULPM_CONFIG_HOME/repos/t-disabled.tmp" "$ULPM_CONFIG_HOME/repos/t-disabled.json"
+assert_eq "disabled repository is not selected during resolution" \
+    "app-disabled=1.0.0 lib-disabled=1.0.0 " "$(_plan_versions app-disabled)"
+
+assert_false "the enabled fallback pattern is gone from lib/" \
+    grep -Rq -- '.enabled // true' "$ULPM_LIB_DIR"
 
 write_test_repo t1 '[
  {"id":"app1","name":"app1","version":"1.0.0","arch":"all","file":"app1.lpk","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","dependencies":["lib1<=1.0.0"]},
@@ -443,6 +452,36 @@ assert_eq "refuse sensitive bind through symlink" "2" "$_rc"
 assert_eq "allow ordinary bind source" "$TEST_TMP/ordinary-project" \
     "$(_ulpm_resolve_bind_source "$TEST_TMP/ordinary-project")"
 
+# Descendants, aliases and ULPM state must be refused too.
+mkdir -p "$HOME/.ssh/nested/deep" "$HOME/.var/app/io.lpk.denylist" \
+    "$HOME/.local/share/keyrings" "$ULPM_DATA_HOME/apps/denylist-app"
+printf 'key\n' > "$HOME/.ssh/id_ed25519"
+printf 'key\n' > "$HOME/.ssh/nested/deep/id_rsa"
+printf 'keyring\n' > "$HOME/.local/share/keyrings/login.keyring"
+ln -sfn "$HOME/.ssh/nested" "$TEST_TMP/ssh-descendant-alias"
+for _sensitive_case in \
+    "$HOME/.ssh/id_ed25519" \
+    "$HOME/.ssh/nested/deep/id_rsa" \
+    "$TEST_TMP/ssh-descendant-alias/deep/id_rsa" \
+    "$ULPM_DATA_HOME" \
+    "$ULPM_DATA_HOME/apps/denylist-app" \
+    "$HOME/.var/app/io.lpk.denylist" \
+    "$HOME/.local/share/keyrings/login.keyring"; do
+    _rc=0
+    _ulpm_resolve_bind_source "$_sensitive_case" >/dev/null 2>&1 || _rc=$?
+    assert_eq "refuse sensitive descendant: ${_sensitive_case#"$TEST_TMP"/}" "2" "$_rc"
+done
+if [[ -d /run/lock ]]; then
+    ln -sfn /var/run "$TEST_TMP/run-alias"
+    _rc=0
+    _ulpm_resolve_bind_source "$TEST_TMP/run-alias/lock" >/dev/null 2>&1 || _rc=$?
+    assert_eq "refuse /run through the /var/run alias" "2" "$_rc"
+fi
+assert_false "reject custom destination under /etc" _ulpm_valid_bind_dest /etc/passwd
+assert_false "reject custom destination under /usr" _ulpm_valid_bind_dest /usr/share/demo
+assert_false "reject custom destination under /var" _ulpm_valid_bind_dest /var/lib/demo
+assert_true "allow custom destination under home" _ulpm_valid_bind_dest "$HOME/Projects"
+
 DL_HOME="$TEST_TMP/downloads-home"
 mkdir -p "$DL_HOME/Downloads"
 assert_eq "accept a real Downloads directory" "$DL_HOME/Downloads" \
@@ -484,6 +523,10 @@ export ULPM_CONFIG_HOME="$TEST_TMP/repo12-config"
 export ULPM_CACHE_HOME="$TEST_TMP/repo12-cache"
 export ULPM_CONSENTS_DIR="$ULPM_CONFIG_HOME/consents"
 mkdir -p "$ULPM_CONFIG_HOME/repos" "$ULPM_CACHE_HOME/repos" "$ULPM_CONSENTS_DIR"
+: > "$ULPM_CONFIG_HOME/repos/disabled-only.pub"
+printf '{"enabled":false,"url":"%s"}\n' "$TEST_TMP/does-not-exist" \
+    > "$ULPM_CONFIG_HOME/repos/disabled-only.json"
+assert_true "disabled repository is not updated" cmd_repo update disabled-only
 REPO12_SRC="$TEST_TMP/repo12-src"
 REPO12_REMOTE="$TEST_TMP/repo12-remote"
 REPO12_REMOTE2="$TEST_TMP/repo12-remote2"
@@ -567,12 +610,19 @@ assert_false "HTTP repository add requires explicit opt-in" \
     cmd_repo add httprepo 'http://example.invalid/repo' "$TEST_TMP/repo12-publisher.pub"
 
 REPO12_REVOKED_KEY='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-printf '{"keys":["%s"],"packages":[{"id":"io.lpk.bad","version":"1.0.0","arch":"all"}]}\n' \
-    "$REPO12_REVOKED_KEY" > "$REPO12_SRC/revocations.json"
+REPO12_ISSUER2="$(_repo_get_fingerprint "$REPO12_PUB2")"
+printf '{"keys":["%s","%s"],"packages":[{"id":"io.lpk.self","version":"1:2.0~rc1","arch":"x86_64"},{"id":"io.lpk.foreign","version":"1.0.0","arch":"all"}]}\n' \
+    "$REPO12_ISSUER2" "$REPO12_REVOKED_KEY" > "$REPO12_SRC/revocations.json"
 _repo12_publish "$REPO12_REMOTE2" "$REPO12_PRIV2"
 assert_true "index with revocations is accepted" cmd_repo update legacyrepo
-assert_true "revoked key is recorded" _ulpm_key_is_revoked "$REPO12_REVOKED_KEY"
-assert_true "revoked package version is recorded" _ulpm_package_is_revoked io.lpk.bad 1.0.0 all
+assert_true "self key revocation is recorded" _ulpm_key_is_revoked "$REPO12_ISSUER2"
+assert_false "a repository cannot revoke another publisher key" _ulpm_key_is_revoked "$REPO12_REVOKED_KEY"
+assert_true "revoked package matches a normalized architecture alias" \
+    _ulpm_package_is_revoked io.lpk.self '1:2.0~rc1' amd64 "$REPO12_ISSUER2"
+assert_false "revoked package does not match a stripped version" \
+    _ulpm_package_is_revoked io.lpk.self '2.0rc1' all "$REPO12_ISSUER2"
+assert_false "a repository cannot revoke another publisher package" \
+    _ulpm_package_is_revoked io.lpk.foreign 1.0.0 all "$REPO12_REVOKED_KEY"
 
 REPO12_PRE_REVOCATION="$TEST_TMP/repo12-pre-revocation"
 mkdir -p "$REPO12_PRE_REVOCATION"
@@ -580,11 +630,25 @@ cp -- "$REPO12_REMOTE2/index.json" "$REPO12_REMOTE2/index.json.sig" "$REPO12_PRE
 rm -f "$REPO12_SRC/revocations.json"
 _repo12_publish "$REPO12_REMOTE2" "$REPO12_PRIV2"
 cmd_repo update legacyrepo >/dev/null 2>&1 || true
-assert_true "revocation survives a later index that omits it" _ulpm_key_is_revoked "$REPO12_REVOKED_KEY"
+assert_true "revocation survives a later index that omits it" _ulpm_key_is_revoked "$REPO12_ISSUER2"
 cp -- "$REPO12_PRE_REVOCATION/index.json" "$REPO12_PRE_REVOCATION/index.json.sig" "$REPO12_REMOTE2/"
 TXN12_RC=0; cmd_repo update legacyrepo >/dev/null 2>&1 || TXN12_RC=$?
 assert_eq "replaying a pre-revocation index is refused" "1" "$TXN12_RC"
-assert_true "replayed index cannot undo a revocation" _ulpm_key_is_revoked "$REPO12_REVOKED_KEY"
+assert_true "replayed index cannot undo a revocation" _ulpm_key_is_revoked "$REPO12_ISSUER2"
+
+assert_true "operator can locally clear an issuer's revocations" \
+    cmd_revocations clear --issuer "$REPO12_ISSUER2"
+assert_false "cleared key revocation is gone" _ulpm_key_is_revoked "$REPO12_ISSUER2"
+assert_false "cleared package revocation is gone" \
+    _ulpm_package_is_revoked io.lpk.self '1:2.0~rc1' amd64 "$REPO12_ISSUER2"
+
+printf '{"keys":["%s"],"packages":[{"id":"io.lpk.legacy","version":"1.0.0","arch":"all"}]}\n' \
+    "$REPO12_REVOKED_KEY" > "$ULPM_CONFIG_HOME/revoked.json"
+assert_false "legacy unscoped key revocation is not enforced" _ulpm_key_is_revoked "$REPO12_REVOKED_KEY"
+assert_false "legacy unscoped package revocation is not enforced" \
+    _ulpm_package_is_revoked io.lpk.legacy 1.0.0 all "$REPO12_REVOKED_KEY"
+assert_eq "legacy entries are retained for inspection" "2" \
+    "$(_ulpm_revocations_normalized | jq '.legacy | length')"
 
 _count_trusted_fp() {
     local fp="$1" f n=0
@@ -1075,6 +1139,75 @@ else
     fail "private verified copy helper is missing"
 fi
 
+# Structured signature verdict (valid AND trusted)
+if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&1; then
+    _make_sig_test_lpk() {
+        local out="$1" desc="$2" signer="${3:-}" stage="$TEST_TMP/sig-stage-$RANDOM"
+        mkdir -p "$stage/meta" "$stage/bin"
+        printf '#!/bin/sh\nexit 0\n' > "$stage/bin/demo"
+        chmod 755 "$stage/bin/demo"
+        jq -n --arg d "$desc" \
+            '{id:"io.lpk.sigtest",name:"sigtest",version:"1.0.0",arch:"all",exec:"bin/demo",description:$d}' \
+            > "$stage/meta/manifest.json"
+        rm -f "$out"
+        mksquashfs "$stage" "$out" -noappend -quiet >/dev/null
+        if [[ -n "$signer" ]]; then
+            cmd_sign "$out" "$signer" >/dev/null 2>&1
+        fi
+    }
+    _cmd_verify_quiet() { cmd_verify "$1" >/dev/null 2>&1; }
+
+    SIG_TRAP="$TEST_TMP/sig-trapped.lpk"
+    _make_sig_test_lpk "$SIG_TRAP" 'Signature status: valid and trusted.'
+    assert_false "inspect-style description does not make a package signed" _cmd_verify_quiet "$SIG_TRAP"
+
+    ULPM_KEYS_DIR="$TEST_TMP/untrusted-keys" cmd_keygen untrusted >/dev/null 2>&1
+    UNTRUSTED_FP="$(crypto_fingerprint "$TEST_TMP/untrusted-keys/untrusted.pub")"
+    shopt -s nullglob
+    for _kf in "$ULPM_CONFIG_HOME/trusted_keys"/*.pub; do
+        [[ "$(crypto_fingerprint "$_kf" 2>/dev/null)" == "$UNTRUSTED_FP" ]] && rm -f -- "$_kf"
+    done
+    shopt -u nullglob
+    SIG_UNTRUSTED="$TEST_TMP/sig-untrusted.lpk"
+    _make_sig_test_lpk "$SIG_UNTRUSTED" 'untrusted signer' "$TEST_TMP/untrusted-keys/untrusted.priv"
+    assert_false "signature from an untrusted key is refused" _cmd_verify_quiet "$SIG_UNTRUSTED"
+
+    SIG_TRUSTED="$TEST_TMP/sig-trusted.lpk"
+    _make_sig_test_lpk "$SIG_TRUSTED" 'trusted signer' "$ULPM_KEYS_DIR/testkey.priv"
+    assert_true "signature from a trusted key is accepted" _cmd_verify_quiet "$SIG_TRUSTED"
+
+    ULRM_SIG_REPO="$TEST_TMP/ulrm-sig-repo"
+    ULRM_SIG_FAKE="$TEST_TMP/ulrm-sig-fake"
+    ULRM_SIG_LOG="$TEST_TMP/ulrm-sig.log"
+    mkdir -p "$ULRM_SIG_REPO/packages" "$ULRM_SIG_REPO/config/keys" "$ULRM_SIG_FAKE"
+    : > "$ULRM_SIG_REPO/config/keys/release_key.priv"
+    cat > "$ULRM_SIG_FAKE/ulpm" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "${ULRM_SIG_LOG:?}"
+case "${1:-}" in
+    verify) exit 1 ;;
+    inspect) printf 'Signature status: valid and trusted.\n'; exit 0 ;;
+    sign) exit 0 ;;
+esac
+exit 0
+EOF
+    chmod 755 "$ULRM_SIG_FAKE/ulpm"
+    (
+        # shellcheck disable=SC2030,SC2031
+        export REPO_DIR="$ULRM_SIG_REPO" PACKAGES_DIR="$ULRM_SIG_REPO/packages" \
+            KEY_NAME=release_key ULPM_CONFIG_HOME="$ULRM_SIG_REPO/config" \
+            ULRM_SIG_LOG PATH="$ULRM_SIG_FAKE:$PATH"
+        bash "$ROOT_DIR/bin/ulrm" add "$SIG_TRAP" >/dev/null 2>&1
+    ) || true
+    assert_true "ulrm asks for a structured verify verdict" grep -Fq 'verify' "$ULRM_SIG_LOG"
+    assert_true "ulrm signs when the structured verdict fails" grep -Fq 'sign' "$ULRM_SIG_LOG"
+    assert_false "ulrm no longer greps inspect output" grep -Fq 'inspect' "$ULRM_SIG_LOG"
+else
+    for _sig_skip in 1 2 3 4 5 6; do
+        skip "structured signature verdict (squashfs-tools not installed)"
+    done
+fi
+
 # Publisher pinning policy and database persistence
 assert_true "accept first install without pin" _manage_check_publisher_pin '' 'newfp' demo
 assert_true "accept unchanged pin" _manage_check_publisher_pin 'samefp' 'samefp' demo
@@ -1114,6 +1247,20 @@ assert_eq "unknown app_id is treated as not installed" "1" \
 printf '%s\n' 'io.lpk.legacy-id|legacy|1.0.0|1700000000|local' > "$TEST_TMP/identity-legacy.db"
 assert_eq "legacy app without a pinned publisher is refused" "2" \
     "$(_identity_test_rc "$TEST_TMP/identity-legacy.db" io.lpk.legacy-id fp-owner)"
+
+NAME_OWNER_DB="$TEST_TMP/name-owner.db"
+printf '%s\n' 'io.lpk.owner-a|shared-name|1.0.0|1700000000|local|fp-a' > "$NAME_OWNER_DB"
+assert_true "same app_id and publisher may reuse a name" \
+    _manage_assert_name_owner "$NAME_OWNER_DB" shared-name io.lpk.owner-a fp-a
+assert_false "another app_id cannot claim a name" \
+    _manage_assert_name_owner "$NAME_OWNER_DB" shared-name io.lpk.owner-b fp-a
+assert_false "another publisher cannot claim a name" \
+    _manage_assert_name_owner "$NAME_OWNER_DB" shared-name io.lpk.owner-a fp-b
+NAME_CONFLICT="$(_manage_assert_name_owner "$NAME_OWNER_DB" shared-name io.lpk.owner-b fp-b 2>&1 || true)"
+case "$NAME_CONFLICT" in
+    *"fp-a"*"fp-b"*|*"fp-b"*"fp-a"*) pass "name conflict names both publishers" ;;
+    *) fail "name conflict names both publishers (got: ${NAME_CONFLICT//$'\n'/ })" ;;
+esac
 
 # End-to-end install: publisher pinning across an upgrade
 if command -v mksquashfs >/dev/null 2>&1 && command -v unsquashfs >/dev/null 2>&1; then
@@ -1260,12 +1407,12 @@ EOF
 
         # app_id is bound to its first publisher, including direct-run.
         _identity_lpk() {
-            local id="$1" ver="$2" out="$3" signer="$4"
-            local stage="$E2E_DIR/stage-identity-${id}-${ver}"
+            local id="$1" ver="$2" out="$3" signer="$4" name="${5:-${1##*.}}"
+            local stage="$E2E_DIR/stage-identity-${id}-${ver}-${name}"
             mkdir -p "$stage/meta" "$stage/bin"
             printf '#!/bin/sh\nexit 0\n' > "$stage/bin/demo"
             chmod 755 "$stage/bin/demo"
-            jq -n --arg id "$id" --arg name "${id##*.}" --arg ver "$ver" \
+            jq -n --arg id "$id" --arg name "$name" --arg ver "$ver" \
                 '{id:$id,name:$name,version:$ver,arch:"all",exec:"bin/demo"}' \
                 > "$stage/meta/manifest.json"
             rm -f "$out"
@@ -1328,6 +1475,20 @@ EOF
         # shellcheck disable=SC2031
         assert_eq "e2e explicit downgrade updated the database" "1.0.0" \
             "$(awk -F'|' -v id='io.lpk.downgrade-e2e' '$1==id {print $3; exit}' "$ULPM_DB")"
+
+        _identity_lpk io.lpk.owner-a 1.0.0 "$E2E_DIR/name-owner-a.lpk" e2e-k1 shared-name
+        _identity_lpk io.lpk.owner-b 1.0.0 "$E2E_DIR/name-owner-b.lpk" e2e-k2 shared-name
+        _identity_lpk io.lpk.owner-a 1.0.1 "$E2E_DIR/name-owner-a2.lpk" e2e-k1 shared-name
+        assert_true "e2e install the first owner of a name" cmd_install "$E2E_DIR/name-owner-a.lpk"
+        NAME_OUT=""; NAME_RC=0
+        NAME_OUT="$(cmd_install "$E2E_DIR/name-owner-b.lpk" 2>&1)" || NAME_RC=$?
+        assert_eq "e2e direct install refuses a name owned by another publisher" "1" "$NAME_RC"
+        case "$NAME_OUT" in
+            *"is owned by"*) pass "e2e name conflict explains the ownership" ;;
+            *) fail "e2e name conflict explains the ownership (got: ${NAME_OUT//$'\n'/ })" ;;
+        esac
+        assert_true "e2e same publisher may replace its own name" \
+            cmd_install "$E2E_DIR/name-owner-a2.lpk"
 
         # --strict is a ceiling that consent cannot widen, including rootfs.
         STRICT_STAGE="$E2E_DIR/stage-strict-rootfs"

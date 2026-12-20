@@ -224,7 +224,10 @@ _ulpm_valid_bind_dest() {
     local dest="$1"
     [[ "$dest" == /* && "$dest" != / ]] || return 1
     case "$dest" in
-        /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*)
+        /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*|\
+        /etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|\
+        /lib|/lib/*|/lib32|/lib32/*|/lib64|/lib64/*|\
+        /boot|/boot/*|/var|/var/*|/root|/root/*|/opt|/opt/*)
             return 1
             ;;
     esac
@@ -343,6 +346,13 @@ find_host_loader() {
 # ------------------------------------------------------------------------------
 # Semantic Version Comparison Engine (Deterministic, Pure Bash Fallback)
 # ------------------------------------------------------------------------------
+
+_ulpm_canonical_version() {
+    local v="${1:-}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    printf '%s\n' "$v"
+}
 
 semver_compare() {
     local v1="${1:-0}" v2="${2:-0}"
@@ -519,6 +529,13 @@ _db_get_publisher_by_id() {
     [[ -n "$app_id" && -f "$db_file" && ! -L "$db_file" ]] || return 1
     fp="$(awk -F'|' -v id="$app_id" '$1 == id { print $6; found = 1; exit } END { if (!found) exit 1 }' "$db_file")" || return 1
     printf '%s\n' "$fp"
+}
+
+# Prints "<id>\t<publisher fingerprint>" for an installation name.
+_db_get_entry_by_name() {
+    local db_file="${1:-}" name="${2:-}"
+    [[ -n "$name" && -f "$db_file" && ! -L "$db_file" ]] || return 1
+    awk -F'|' -v n="$name" '$2 == n { printf "%s\t%s\n", $1, $6; found = 1; exit } END { if (!found) exit 1 }' "$db_file"
 }
 
 db_remove_entry() {

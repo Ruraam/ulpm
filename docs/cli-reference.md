@@ -49,6 +49,8 @@ Targets:
 
 Repository installs are resolved to the highest matching version, downloaded to the cache, checked against the index SHA-256, and then installed. Before any state change, ULPM verifies the signature, manifest, declared dependencies and publisher fingerprint.
 
+An installation name is owned by the `app_id` and publisher that installed it first. A different owner is refused with both publishers named; the same owner can replace its own installation.
+
 Aliases: `-i`, `add`, `-a`.
 
 ### `remove`
@@ -137,6 +139,14 @@ Reports the signature status:
 - `unsigned package`
 - `signature valid, publisher key not trusted`
 - invalid or unreadable
+
+### `verify`
+
+```bash
+ulpm verify <package.lpk>
+```
+
+Returns exit code 0 only when the package signature is **valid and the publisher key is trusted**. Unsigned packages, valid-but-untrusted signatures and invalid signatures all return non-zero. It prints no manifest, so callers such as `ulrm` cannot be fooled by manifest text.
 
 Then prints the embedded manifest.
 
@@ -229,6 +239,16 @@ ulpm permissions reset <name|app_id>
 ```
 
 Shows the requested and granted permissions, publisher fingerprint, compatibility profile and whether local overrides are active. `grant` records consent for the current requested set, `revoke` removes it (the next run prompts or uses least privilege), and `reset` deletes the override file.
+
+### `revocations`
+
+```bash
+ulpm revocations list
+ulpm revocations clear --issuer <fingerprint>
+ulpm revocations clear --all
+```
+
+Lists signed revocations or locally cancels them. Entries are scoped to the fingerprint of the key that issued them; a repository cannot revoke another publisher's key or package. Legacy unscoped entries are shown but not enforced. Cancelling is local: a later repository update can re-add an entry that is still present in its signed index.
 
 Alias: `perms`.
 
