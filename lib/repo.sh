@@ -13,13 +13,65 @@ _repo_cache()      { printf '%s/%s\n' "$(_repo_cache_root)" "$1"; }
 
 # Download base is the signed index base_url when present, otherwise the
 # repository URL pinned in local configuration. Never an unsigned cache file.
+_repo_validate_base_url() {
+    local name="${1:-}" base="${2:-}" cfg url scheme authority host cfg_scheme cfg_authority cfg_host
+    cfg="$(_repo_config "$name")"
+    url="$(jq -r '.url // empty' "$cfg" 2>/dev/null || true)"
+    [[ -n "$base" && "$base" != *$'\n'* && "$base" != *$'\r'* ]] || return 1
+
+    case "$url" in
+        /*|./*|../*|file://*)
+            case "$base" in
+                /*|file://*) return 0 ;;
+                *)
+                    error "Repository '$name': remote base_url '$base' is not allowed for a local repository."
+                    return 1
+                    ;;
+            esac
+            ;;
+    esac
+
+    [[ "$base" =~ ^(https?)://([^/?#]+) ]] || {
+        error "Repository '$name': base_url must be an absolute HTTPS URL (got '$base')."
+        return 1
+    }
+    scheme="${BASH_REMATCH[1],,}"
+    authority="${BASH_REMATCH[2]}"
+    [[ "$authority" != *@* ]] || {
+        error "Repository '$name': base_url must not contain userinfo."
+        return 1
+    }
+    host="${authority%%:*}"
+    host="${host%.}"; host="${host,,}"
+
+    [[ "$url" =~ ^(https?)://([^/?#]+) ]] || return 1
+    cfg_scheme="${BASH_REMATCH[1],,}"
+    cfg_authority="${BASH_REMATCH[2]}"
+    cfg_host="${cfg_authority%%:*}"
+    cfg_host="${cfg_host%.}"; cfg_host="${cfg_host,,}"
+    [[ "$host" == "$cfg_host" ]] || {
+        error "Repository '$name': base_url host '$host' does not match repository host '$cfg_host'."
+        return 1
+    }
+    if [[ "$scheme" == "http" ]]; then
+        [[ "$cfg_scheme" == "http" && "$(jq -r '.allow_insecure_http // false' "$cfg" 2>/dev/null)" == true ]] || {
+            error "Repository '$name': HTTP base_url requires an explicit per-repository --allow-http opt-in."
+            return 1
+        }
+    fi
+    return 0
+}
+
 _repo_base_url_for() {
     local name="${1:-}" index cfg signed
     index="$(_repo_cache "$name")/index.json"
     cfg="$(_repo_config "$name")"
-    signed=""
-    [[ -f "$index" ]] && signed="$(jq -r '.base_url // empty' "$index" 2>/dev/null || true)"
+    [[ -f "$index" ]] || return 1
+    # Re-verify the cached generation; a cache file alone is not trusted.
+    _repo_verify_index "$name" "$index" "$(_repo_cache "$name")/index.json.sig" "$(_repo_key "$name")" >/dev/null 2>&1 || return 1
+    signed="$(jq -r '.base_url // empty' "$index" 2>/dev/null || true)"
     if [[ -n "$signed" ]]; then
+        _repo_validate_base_url "$name" "$signed" || return 1
         _repo_base_url "$signed"
         return 0
     fi
@@ -124,12 +176,24 @@ repo_download_payload() {
 }
 
 _repo_iso_epoch() {
-    date -u -d "$1" +%s 2>/dev/null
+    local ts="${1:-}" epoch round
+    [[ "$ts" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || return 1
+    epoch="$(date -u -d "$ts" +%s 2>/dev/null)" || return 1
+    round="$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" || return 1
+    [[ "$round" == "$ts" ]] || return 1
+    printf '%s\n' "$epoch"
 }
 
 _repo_max_index_age() {
     local days="${ULPM_INDEX_MAX_AGE_DAYS:-30}"
     [[ "$days" =~ ^[0-9]+$ ]] && (( days > 0 )) || days=30
+    printf '%s\n' "$((days * 86400))"
+}
+
+_repo_max_validity() {
+    local days="${ULPM_INDEX_MAX_VALIDITY_DAYS:-366}"
+    [[ "$days" =~ ^[0-9]+$ ]] && (( days > 0 )) || days=366
+    (( days > 3650 )) && days=3650
     printf '%s\n' "$((days * 86400))"
 }
 
@@ -153,6 +217,16 @@ _repo_check_freshness() {
     if [[ -n "$expires" ]]; then
         exp_epoch="$(_repo_iso_epoch "$expires")" || {
             error "Repository '$name' index has an invalid expiry timestamp: $expires"
+            return 1
+        }
+        (( exp_epoch >= gen_epoch )) || {
+            error "Repository '$name' index expires before it was generated."
+            return 1
+        }
+        local max_validity
+        max_validity="$(_repo_max_validity)"
+        (( exp_epoch - gen_epoch <= max_validity )) || {
+            error "Repository '$name' index validity window exceeds $((max_validity / 86400)) day(s)."
             return 1
         }
         (( now <= exp_epoch )) || {

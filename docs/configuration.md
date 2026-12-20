@@ -258,6 +258,7 @@ Changing the publisher or widening the requested permissions invalidates the rec
 | `ULPM_DBUS_EXTRA` | unset | Extra validated `xdg-dbus-proxy` `--talk`/`--own` arguments |
 | `ULPM_DBUS_UNFILTERED` | `0` | `1` explicitly allows an unfiltered session bus when no proxy is available (ignored under `--strict`) |
 | `ULPM_INDEX_MAX_AGE_DAYS` | `30` | Maximum age of a repository index when it has no signed `expires` |
+| `ULPM_INDEX_MAX_VALIDITY_DAYS` | `366` | Maximum signed validity window (`expires - generated`), capped at 3650 |
 
 ### Build and packaging
 
