@@ -646,13 +646,13 @@ lpk_run_rootfs() {
         --unshare-pid
         --unshare-cgroup-try
         --chdir "$HOME"
+        --ro-bind "$rootfs_dir" /
         --proc /proc
         --dev /dev
         --ro-bind /sys /sys
         --tmpfs /tmp
         --tmpfs /run
         --tmpfs /var/tmp
-        --ro-bind "$rootfs_dir" /
         --bind "$app_data_dir/.home-mnt" /home
         --bind "$app_data_dir/home" "$HOME"
         --bind "$app_data_dir/tmp" /tmp
@@ -923,6 +923,13 @@ lpk_run_isolated() {
         return 1
     }
     pkg_path="$verified_pkg"
+    local verified_hash_before payload_integrity_failed=0
+    verified_hash_before="$(sha256sum "$pkg_path" 2>/dev/null | awk '{print $1}')" || verified_hash_before=""
+    [[ -n "$verified_hash_before" ]] || {
+        error "Could not hash the verified package payload."
+        rm -rf -- "$(dirname -- "$verified_pkg")"
+        return 1
+    }
 
     local mnt_dir dbus_proxy_dir dbus_pid=""
     mnt_dir="$(mktemp -d "${cache_dir}/mnt_${instance_id}.XXXXXX")"
@@ -933,6 +940,14 @@ lpk_run_isolated() {
     _cleanup_sandbox_instance() {
         (( ${cleanup_done:-0} )) && return 0
         cleanup_done=1
+        if [[ -n "${verified_pkg:-}" && -f "$verified_pkg" && -n "${verified_hash_before:-}" ]]; then
+            local _after_hash
+            _after_hash="$(sha256sum "$verified_pkg" 2>/dev/null | awk '{print $1}')" || _after_hash=""
+            if [[ "$_after_hash" != "$verified_hash_before" ]]; then
+                error "Signed package payload changed during execution; integrity check failed."
+                payload_integrity_failed=1
+            fi
+        fi
         exec 9<&- 2>/dev/null || true
         if [[ -n "${dbus_pid:-}" ]] && kill -0 "$dbus_pid" 2>/dev/null; then
             kill "$dbus_pid" 2>/dev/null || true
@@ -1181,6 +1196,7 @@ lpk_run_isolated() {
             "$cli_no_gpu" "$cli_no_audio" "$cli_no_gui" "$cli_no_input" custom_binds "$granted_json" "$strict_flag" "$@" || rootfs_rc=$?
         _cleanup_sandbox_instance
         trap - EXIT
+        (( payload_integrity_failed )) && return 1
         return "$rootfs_rc"
     fi
     unset ULPM_SANDBOX_APP_DATA_DIR
@@ -1337,6 +1353,7 @@ EOF
         "$real_exec" ${extra_app_flags[@]+"${extra_app_flags[@]}"} ${sanitized_args[@]+"${sanitized_args[@]}"} || app_exit_code=$?
         _cleanup_sandbox_instance
         trap - EXIT
+        (( payload_integrity_failed )) && return 1
         return "$app_exit_code"
     fi
 
@@ -1728,5 +1745,6 @@ EOF
 
     _cleanup_sandbox_instance
     trap - EXIT
+    (( payload_integrity_failed )) && return 1
     return "$app_exit_code"
 }

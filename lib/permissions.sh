@@ -475,6 +475,7 @@ _ulpm_consent_text() {
     [[ -n "$publisher" ]] && printf '  publisher fingerprint: %s\n' "$publisher"
     if [[ "$mode" == "rootfs" ]]; then
         printf '  execution mode: rootfs (host-root namespace; filesystem.home and manifest custom binds are not applied)\n'
+        printf '  rootfs mount points are internal to the payload; host binds still follow the granted permissions\n'
     fi
     if [[ -n "$provenance" ]]; then
         printf '  package provenance (converted, not first-party): %s\n' "$(printf '%s' "$provenance" | cat -v)"

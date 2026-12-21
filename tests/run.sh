@@ -37,6 +37,8 @@ source "$ULPM_LIB_DIR/permissions.sh"
 source "$ULPM_LIB_DIR/manifest.sh"
 # shellcheck source=lib/sandbox.sh
 source "$ULPM_LIB_DIR/sandbox.sh"
+# shellcheck source=lib/run.sh
+source "$ULPM_LIB_DIR/run.sh"
 # shellcheck source=lib/manage.sh
 source "$ULPM_LIB_DIR/manage.sh"
 # shellcheck source=lib/deps.sh
@@ -1537,6 +1539,59 @@ PACK_FAIL_RC=0
 assert_eq "packaging failure is reported" "1" "$PACK_FAIL_RC"
 assert_false "packaging failure leaves no artifact" test -e "$PACK_FAIL_OUT"
 
+# Application argv is preserved exactly
+ARGS_PKG="$TEST_TMP/args-fixture.lpk"
+: > "$ARGS_PKG"
+_capture_run_argv() (
+    local -a captured=()
+    lpk_run_isolated() { captured=("$@"); }
+    cmd_run "$@" >/dev/null 2>&1
+    printf '%q\n' "${captured[@]}"
+)
+assert_eq "run argv with an explicit separator" \
+    "$(printf '%q\n' --no-gui "$ARGS_PKG" --foo -x)" \
+    "$(_capture_run_argv --no-gui "$ARGS_PKG" -- --foo -x)"
+assert_eq "run argv without a separator" \
+    "$(printf '%q\n' --no-gui "$ARGS_PKG" --foo -x)" \
+    "$(_capture_run_argv --no-gui "$ARGS_PKG" --foo -x)"
+assert_eq "run argv preserves empty, spaces, globs and newlines" \
+    "$(printf '%q\n' --no-gui "$ARGS_PKG" "" "two words" '*' $'line1\nline2')" \
+    "$(_capture_run_argv --no-gui "$ARGS_PKG" -- "" "two words" '*' $'line1\nline2')"
+assert_eq "run argv preserves multiple separators" \
+    "$(printf '%q\n' --no-gui "$ARGS_PKG" -- a -- b)" \
+    "$(_capture_run_argv --no-gui "$ARGS_PKG" -- -- a -- b)"
+assert_eq "run argv preserves a user-requested literal --" \
+    "$(printf '%q\n' --no-gui "$ARGS_PKG" --)" \
+    "$(_capture_run_argv --no-gui "$ARGS_PKG" -- --)"
+# Rootfs mount-point preparation and declared-type policy (#61)
+ROOT61="$TEST_TMP/root61"
+mkdir -p "$ROOT61/etc" "$ROOT61/usr/bin"
+ln -s usr/bin "$ROOT61/bin"
+assert_true "prepare rootfs mount points" _pack_prepare_rootfs_mountpoints "$ROOT61"
+for _mp in proc sys dev tmp run var var/tmp home media mnt; do
+    assert_true "mount point exists: /$_mp" test -d "$ROOT61/$_mp"
+done
+assert_true "usrmerge /bin symlink is preserved" test -L "$ROOT61/bin"
+mkdir -p "$ROOT61/proc"
+printf 'keep\n' > "$ROOT61/proc/marker"
+assert_true "pre-existing mount point is accepted" _pack_prepare_rootfs_mountpoints "$ROOT61"
+assert_true "pre-existing mount point content is preserved" test -f "$ROOT61/proc/marker"
+
+ROOT61_LINK="$TEST_TMP/root61-link"
+mkdir -p "$ROOT61_LINK/etc" "$ROOT61_LINK/usr/bin" "$TEST_TMP/outside61"
+ln -s "$TEST_TMP/outside61" "$ROOT61_LINK/proc"
+assert_false "symlinked mount point is refused" _pack_prepare_rootfs_mountpoints "$ROOT61_LINK"
+
+ROOT61_FILE="$TEST_TMP/root61-file"
+mkdir -p "$ROOT61_FILE/etc" "$ROOT61_FILE/usr/bin"
+printf 'not a dir\n' > "$ROOT61_FILE/dev"
+assert_false "file mount-point conflict is refused" _pack_prepare_rootfs_mountpoints "$ROOT61_FILE"
+
+assert_eq "declared rootfs type is kept" "rootfs" "$(_pack_resolve_type rootfs true)"
+assert_eq "declared app type is kept" "app" "$(_pack_resolve_type app false)"
+assert_eq "undeclared rootfs structure is inferred" "rootfs" "$(_pack_resolve_type '' true)"
+assert_false "declared app with rootfs structure is refused" _pack_resolve_type app true
+assert_false "declared rootfs without structure is refused" _pack_resolve_type rootfs false
 # Bounded APT dependency plan (#60)
 _deb60_plan_case() (
     local sim="$1" root="$TEST_TMP/deb60" edges="${2:-}"
@@ -1998,6 +2053,16 @@ EOF
             lpk_run_isolated "$@" "$pkg" >/dev/null 2>&1
         )
 
+        _run_cmd_args() (
+            local log="$1" pkg="$2"
+            shift 2
+            is_proot() { return 1; }
+            can_use_fuse() { return 1; }
+            # shellcheck disable=SC2030,SC2031
+            export PATH="$FAKE_BIN:$PATH" ULPM_FAKE_BWRAP_LOG="$log"
+            cmd_run --no-gui "$pkg" "$@" >/dev/null 2>&1
+        )
+
         CONSENT_LOG1="$E2E_DIR/bwrap-no-consent.args"
         _run_fake_sandbox "$CONSENT_LOG1" "$CONSENT_PKG" --no-gui || true
         if grep -Fxq -- '--unshare-net' "$CONSENT_LOG1"; then
@@ -2020,6 +2085,16 @@ EOF
         assert_false "e2e no unconsented media bind" grep -Fq -- '--bind-try /media' "$CONSENT_LOG2"
         assert_false "e2e no unconsented system dbus bind" grep -Fq -- '--bind-try /run/dbus/system_bus_socket' "$CONSENT_LOG2"
         assert_false "e2e no unconsented shared shm" grep -Fq -- '--dev-bind /dev/shm' "$CONSENT_LOG2"
+
+        APP_ARG_LOG="$E2E_DIR/bwrap-app-args.args"
+        _run_cmd_args "$APP_ARG_LOG" "$E2E_P2" -- --dash-arg "two words" || true
+        assert_true "e2e app receives dash arguments" grep -Fxq -- '--dash-arg' "$APP_ARG_LOG"
+        assert_true "e2e app receives arguments with spaces" grep -Fxq -- 'two words' "$APP_ARG_LOG"
+        assert_false "e2e app does not receive an injected --" grep -Fxq -- '--' "$APP_ARG_LOG"
+        APP_ARG_LOG2="$E2E_DIR/bwrap-app-args-literal.args"
+        _run_cmd_args "$APP_ARG_LOG2" "$E2E_P2" -- --dash-arg -- || true
+        assert_eq "e2e app receives exactly the user-requested --" "1" \
+            "$(grep -Fxc -- '--' "$APP_ARG_LOG2" 2>/dev/null || true)"
 
         # app_id is bound to its first publisher, including direct-run.
         _identity_lpk() {
@@ -2111,6 +2186,46 @@ EOF
         ROOTFS_LOG="$E2E_DIR/bwrap-packed-rootfs.args"
         assert_true "e2e run the packed rootfs" \
             _run_fake_sandbox "$ROOTFS_LOG" "$ROOTFS_PKG" --no-gui
+        ROOT_ARG_LOG="$E2E_DIR/bwrap-rootfs-args.args"
+        _run_cmd_args "$ROOT_ARG_LOG" "$ROOTFS_PKG" -- --root-arg || true
+        assert_true "e2e rootfs receives dash arguments" grep -Fxq -- '--root-arg' "$ROOT_ARG_LOG"
+        assert_false "e2e rootfs does not receive an injected --" grep -Fxq -- '--' "$ROOT_ARG_LOG"
+
+        # shellcheck disable=SC2016
+        assert_true "packed rootfs contains the mount points" \
+            bash -c 'listing="$(unsquashfs -ll "$1" 2>/dev/null)"; for p in proc sys dev tmp run var var/tmp home media mnt; do grep -Eq "squashfs-root/(root/)?$p$" <<< "$listing" || exit 1; done' \
+            _ "$ROOTFS_PKG"
+
+        _rootfs_bind_before_proc() {
+            local -a args=()
+            local i root_line="" proc_line=""
+            mapfile -t args < "$1"
+            for ((i = 1; i < ${#args[@]} - 1; i++)); do
+                if [[ "${args[i-1]}" == "--ro-bind" && "${args[i+1]}" == "/" ]]; then
+                    root_line="$i"
+                fi
+                [[ "${args[i]}" == "--proc" ]] && proc_line="$i"
+            done
+            [[ -n "$root_line" && -n "$proc_line" ]] && (( root_line < proc_line ))
+        }
+        assert_true "rootfs bind precedes /proc in bwrap arguments" \
+            _rootfs_bind_before_proc "$ROOTFS_LOG"
+
+        _payload_tamper_run() (
+            is_proot() { return 1; }
+            can_use_fuse() { return 1; }
+            # shellcheck disable=SC2317,SC2329
+            unsquashfs() {
+                local -a args=("$@")
+                local pkg="${args[${#args[@]}-1]}"
+                command unsquashfs "$@" || return $?
+                printf 'X' >> "$pkg"
+            }
+            # shellcheck disable=SC2030,SC2031
+            export PATH="$FAKE_BIN:$PATH" ULPM_FAKE_BWRAP_LOG="$E2E_DIR/bwrap-tamper.args"
+            lpk_run_isolated --no-gui "$E2E_P2" >/dev/null 2>&1
+        )
+        assert_false "payload change during run is detected" _payload_tamper_run
 
         _identity_lpk io.lpk.owner-a 1.0.0 "$E2E_DIR/name-owner-a.lpk" e2e-k1 shared-name
         _identity_lpk io.lpk.owner-b 1.0.0 "$E2E_DIR/name-owner-b.lpk" e2e-k2 shared-name

@@ -162,6 +162,8 @@ ulpm run [flags] <name|app_id|package.lpk> [-- app_args...]
 
 The target is resolved and signature-checked before execution. Without a working Bubblewrap sandbox, execution is refused unless `ULPM_UNSAFE_NO_SANDBOX=1` is set.
 
+Arguments after the target are passed to the application exactly as given; an explicit `--` separates ULPM options from application arguments and is not forwarded. To pass a literal `--` to the application, put it after the separator (`ulpm run app -- --`).
+
 | Flag | Effect |
 | :--- | :--- |
 | `--gaming` | Select the named `gaming` compatibility profile (consented as part of the request) |
