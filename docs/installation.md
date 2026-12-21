@@ -47,7 +47,25 @@ The installer provides an interactive menu:
 2. **System-wide installation** in `/usr/local/bin/ulpm` (via `sudo`/`doas`)
 3. **APT installation** on Debian/Ubuntu from the signed ULPM repository
 
-When run from a source checkout, it copies the local `bin/` and `lib/` tree. When run remotely, it downloads the files and verifies them against `SHA256SUMS` when available.
+When run from a source checkout, it copies the local `bin/` and `lib/` tree from the script's own directory (not `$PWD`). When piped or run remotely, it downloads `$ULPM_REF` (default `main`) and requires the SHA-256 of `SHA256SUMS` to be pinned out of band:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Ruraam/ulpm/main/install.sh \
+  | bash -s -- --sums-sha256 <64-hex-digest>
+```
+
+Without `--sums-sha256` (or `ULPM_SHA256SUMS_SHA256`), a network installation is refused before writing anything. The `SHA256SUMS` file must match that pinned digest, and every downloaded module/binary must match its entry. A pipe install never guesses a local source from the current directory.
+
+### Installation layouts
+
+| Method | Binary | Modules | Notes |
+| :--- | :--- | :--- | :--- |
+| `install.sh --user` | `~/.local/bin/ulpm` | `~/.local/lib/ulpm` | User layout |
+| `install.sh --system` | `/usr/local/bin/ulpm` | `/usr/local/lib/ulpm` | System layout |
+| `make install` | `$PREFIX/bin/ulpm` (symlink) | `$PREFIX/share/ulpm/lib` | Engine under `$PREFIX/share/ulpm` |
+| APT / Debup | `/usr/bin/ulpm` | `/usr/lib/ulpm` | Package-managed |
+
+`ulpm self-update` works only when the engine and binary are regular, non-symlinked paths inside one of these recognized roots; it refuses an unsupported layout explicitly. It never relocates an installation silently. To migrate between layouts, reinstall with the target method and remove the old one deliberately.
 
 ### Installer options
 
@@ -62,6 +80,7 @@ When run from a source checkout, it copies the local `bin/` and `lib/` tree. Whe
 | `--bin-dir <dir>` | Custom absolute binary directory |
 | `--apt` | Install from the signed APT repository (Debian/Ubuntu) |
 | `--ref <ref>` | Git branch or tag used by the remote installer (default: `main`) |
+| `--sums-sha256 <digest>` | Pin the SHA-256 of `SHA256SUMS` (required for network installs) |
 | `-y`, `--yes` | Assume yes for prompts |
 | `--no-deps` | Do not install missing host packages automatically |
 | `--with-ulrm` | Install the `ulrm` repository manager |

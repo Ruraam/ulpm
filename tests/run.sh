@@ -110,6 +110,27 @@ else
     skip "make targets (make not installed)"
 fi
 
+assert_true "command dispatch: --version" bash "$ROOT_DIR/bin/ulpm" --version
+assert_true "command dispatch: help" bash "$ROOT_DIR/bin/ulpm" help
+assert_false "command dispatch: unknown command fails" \
+    bash "$ROOT_DIR/bin/ulpm" definitely-not-a-command
+
+if command -v make >/dev/null 2>&1; then
+    MAKE_DESTDIR="$TEST_TMP/destdir"
+    assert_true "make install succeeds" make -C "$ROOT_DIR" DESTDIR="$MAKE_DESTDIR" install
+    assert_true "make install installs the binary" \
+        test -f "$MAKE_DESTDIR/usr/local/share/ulpm/bin/ulpm"
+    assert_true "make install installs a module" \
+        test -f "$MAKE_DESTDIR/usr/local/share/ulpm/lib/utils.sh"
+    assert_true "make uninstall succeeds" make -C "$ROOT_DIR" DESTDIR="$MAKE_DESTDIR" uninstall
+    assert_false "make uninstall removes the installed tree" \
+        test -e "$MAKE_DESTDIR/usr/local/share/ulpm"
+else
+    for _make_skip in 1 2 3 4 5; do
+        skip "make install/uninstall (make not installed)"
+    done
+fi
+
 # Identifier validation
 assert_true "bin/ulpm is executable in the tree" test -x "$ROOT_DIR/bin/ulpm"
 assert_true "bin/ulrm is executable in the tree" test -x "$ROOT_DIR/bin/ulrm"
@@ -365,7 +386,7 @@ assert_eq "dependency <= is not upgraded to the newest version" \
 PLAN_FULL="$(_deps_resolve_plan app1)"
 PLAN_ENTRY="$(head -n 1 <<< "$PLAN_FULL")"
 assert_eq "plan entry is typed" \
-    "arch constraint file id name repo sha256 version" \
+    "arch constraint dependencies file id name repo runtime runtime_abi sha256 type version" \
     "$(jq -r 'keys | sort | join(" ")' <<< "$PLAN_ENTRY")"
 assert_eq "plan entry records the selected repository" "t1" "$(jq -r '.repo' <<< "$PLAN_ENTRY")"
 assert_eq "plan entry records the constraint" "<=1.0.0" "$(jq -r '.constraint' <<< "$PLAN_ENTRY")"
@@ -488,6 +509,19 @@ assert_false "reject unknown launch field" manifest_validate_json '{"launch":{"m
 assert_false "reject type/kind disagreement" manifest_validate_json '{"type":"app","kind":"rootfs"}'
 assert_false "reject invalid launch mode" manifest_validate_json '{"launch":{"mode":"surprise"}}'
 assert_false "reject non-boolean permission" manifest_validate_json '{"permissions":{"network":"yes"}}'
+_MANIFEST_BOUND_DESC="$(head -c 4096 /dev/zero | tr '\0' 'a')"
+assert_true "accept description at the 4096-character bound" \
+    manifest_validate_json "{\"name\":\"x\",\"description\":\"$_MANIFEST_BOUND_DESC\"}"
+assert_false "reject description above the 4096-character bound" \
+    manifest_validate_json "{\"name\":\"x\",\"description\":\"${_MANIFEST_BOUND_DESC}a\"}"
+assert_true "accept 512 dependencies" \
+    manifest_validate_json "$(jq -cn '{name:"x",dependencies:[range(512)|"io.lpk.d\(.)"]}')"
+assert_false "reject 513 dependencies" \
+    manifest_validate_json "$(jq -cn '{name:"x",dependencies:[range(513)|"io.lpk.d\(.)"]}')"
+assert_true "accept 256 custom binds" \
+    _ulpm_permissions_normalize "$(jq -cn '{permissions:{filesystem:{custom:[range(256)|{path:"/tmp/ulpm-bind-\(.)",mode:"read"}]}}}')"
+assert_false "reject 257 custom binds" \
+    _ulpm_permissions_normalize "$(jq -cn '{permissions:{filesystem:{custom:[range(257)|{path:"/tmp/ulpm-bind-\(.)",mode:"read"}]}}}')"
 assert_true "accept a valid conversion provenance" manifest_validate_json \
     '{"name":"x","provenance":{"converter":"deb-pack","source":"https://example.com/a.deb","upstream_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}'
 assert_false "reject provenance without an upstream hash" manifest_validate_json \
@@ -1211,6 +1245,50 @@ else
     skip "converted package provenance in inspect (squashfs-tools not installed)"
 fi
 
+# Installer: pipe mode must not guess a local tree from $PWD
+PIPE_HOME="$TEST_TMP/pipe-home"
+FAKE_INSTALL_TREE="$TEST_TMP/fake-install-tree"
+mkdir -p "$PIPE_HOME" "$FAKE_INSTALL_TREE"
+cp -a "$ROOT_DIR/bin" "$ROOT_DIR/lib" "$FAKE_INSTALL_TREE/" 2>/dev/null || true
+PIPE_RC=0
+(
+    cd "$FAKE_INSTALL_TREE" || exit 1
+    # shellcheck disable=SC2002
+    cat "$ROOT_DIR/install.sh" | HOME="$PIPE_HOME" \
+        XDG_CONFIG_HOME="$PIPE_HOME/.config" XDG_DATA_HOME="$PIPE_HOME/.local/share" \
+        XDG_CACHE_HOME="$PIPE_HOME/.cache" XDG_STATE_HOME="$PIPE_HOME/.local/state" \
+        NO_COLOR=1 bash -s -- --user --yes --no-deps --without-ulrm --no-integrate >/dev/null 2>&1
+) || PIPE_RC=$?
+assert_false "pipe install does not use \$PWD as a local source" test -e "$PIPE_HOME/.local/bin/ulpm"
+assert_eq "pipe install without a pinned checksum is refused" "1" "$PIPE_RC"
+assert_true "installer documents the missing checksum refusal" \
+    grep -Fq 'Network installation requires the pinned SHA-256' "$ROOT_DIR/install.sh"
+
+PIPE_RC=0
+(
+    cd "$FAKE_INSTALL_TREE" || exit 1
+    # shellcheck disable=SC2002
+    cat "$ROOT_DIR/install.sh" | HOME="$PIPE_HOME" \
+        XDG_CONFIG_HOME="$PIPE_HOME/.config" XDG_DATA_HOME="$PIPE_HOME/.local/share" \
+        XDG_CACHE_HOME="$PIPE_HOME/.cache" XDG_STATE_HOME="$PIPE_HOME/.local/state" \
+        NO_COLOR=1 bash -s -- --user --yes --no-deps --without-ulrm --no-integrate --sums-sha256 bad >/dev/null 2>&1
+) || PIPE_RC=$?
+assert_eq "pipe install rejects an invalid checksum pin" "1" "$PIPE_RC"
+
+INJECT_HOME="$TEST_TMP/inject-home"
+INJECT_MARKER="$TEST_TMP/injected-marker"
+mkdir -p "$INJECT_HOME"
+INJECT_RC=0
+HOME="$INJECT_HOME" XDG_CONFIG_HOME="$INJECT_HOME/.config" XDG_DATA_HOME="$INJECT_HOME/.local/share" \
+XDG_CACHE_HOME="$INJECT_HOME/.cache" XDG_STATE_HOME="$INJECT_HOME/.local/state" NO_COLOR=1 \
+    bash "$ROOT_DIR/install.sh" --user --yes --no-deps --without-ulrm --no-integrate \
+        --bin-dir "$TEST_TMP/bin\$(touch $INJECT_MARKER)" >/dev/null 2>&1 || INJECT_RC=$?
+assert_eq "hostile BIN_DIR is refused" "1" "$INJECT_RC"
+assert_false "hostile BIN_DIR never executes" test -e "$INJECT_MARKER"
+
+assert_false "self-update refuses an unsupported install layout" \
+    _self_update_safe_target /opt/unknown/ulpm 'library directory'
+
 # WAL durability and pending-recovery guards (#39)
 TXN39_WAL_DIR="$ULPM_STATE_HOME/wal"
 mkdir -p "$TXN39_WAL_DIR"
@@ -1310,7 +1388,33 @@ EPOCH_CMP=0
 semver_compare '2.0-1' '1:2.0-1' || EPOCH_CMP=$?
 assert_eq "Debian epoch ordering is symmetric" "2" "$EPOCH_CMP"
 
-if command -v dpkg-deb >/dev/null 2>&1; then
+_version_cmp() {
+    local rc=0
+    semver_compare "$1" "$2" || rc=$?
+    printf '%s\n' "$rc"
+}
+assert_eq "version order: equality" "0" "$(_version_cmp '1.0' '1.0')"
+assert_eq "version order: longer numeric suffix is greater" "1" "$(_version_cmp '1.0.0' '1.0')"
+assert_eq "version order: tilde pre-release is lower" "2" "$(_version_cmp '1.0~rc1' '1.0')"
+assert_eq "version order: pre-release sequence" "2" "$(_version_cmp '1.0~rc1' '1.0~rc2')"
+assert_eq "version order: Debian revision" "1" "$(_version_cmp '1.0-2' '1.0-1')"
+assert_eq "version order: numeric segments compare numerically" "1" "$(_version_cmp '1.10' '1.9')"
+assert_eq "version order: letter suffix sorts after end" "1" "$(_version_cmp '1.0a' '1.0')"
+assert_eq "version order: separators are equivalent" "0" "$(_version_cmp '1.0+1' '1.0_1')"
+assert_eq "version order: epoch dominates" "1" "$(_version_cmp '1:0' '0:99')"
+assert_eq "version order: missing epoch means zero" "0" "$(_version_cmp '0:2' '2')"
+
+PLAN_MANIFEST='{"id":"io.lpk.plan","name":"plan","version":"1.0","arch":"x86_64","type":"app","runtime":"rt","runtime_abi":"abi1","dependencies":["io.lpk.dep>=1"]}'
+PLAN_ENTRY_OK='{"id":"io.lpk.plan","name":"plan","version":"1.0","arch":"amd64","type":"app","runtime":"rt","runtime_abi":"abi1","dependencies":["io.lpk.dep>=1"]}'
+assert_true "plan entry matches the manifest" manifest_matches_plan_entry "$PLAN_MANIFEST" "$PLAN_ENTRY_OK"
+assert_false "plan entry mismatch: runtime" \
+    manifest_matches_plan_entry "$PLAN_MANIFEST" "$(jq -c '.runtime="other"' <<< "$PLAN_ENTRY_OK")"
+assert_false "plan entry mismatch: type" \
+    manifest_matches_plan_entry "$PLAN_MANIFEST" "$(jq -c '.type="rootfs"' <<< "$PLAN_ENTRY_OK")"
+assert_false "plan entry mismatch: dependencies" \
+    manifest_matches_plan_entry "$PLAN_MANIFEST" "$(jq -c '.dependencies=[]' <<< "$PLAN_ENTRY_OK")"
+
+if command -v ar >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
     DEB_FIXTURE_ROOT="$TEST_TMP/deb-fixture"
     DEB_FIXTURE="$TEST_TMP/ulpm-fixture_1:2.0-1_all.deb"
     DEB_FIXTURE_OUT="$TEST_TMP/ulpm-fixture.lpk"
@@ -1329,11 +1433,20 @@ EOF
     chmod 755 "$DEB_FIXTURE_ROOT/DEBIAN/preinst"
     printf '#!/bin/sh\nexit 0\n' > "$DEB_FIXTURE_ROOT/usr/bin/ulpm-fixture"
     chmod 755 "$DEB_FIXTURE_ROOT/usr/bin/ulpm-fixture"
-    dpkg-deb --build "$DEB_FIXTURE_ROOT" "$DEB_FIXTURE" >/dev/null 2>&1
+    DEB_PAYLOAD_TMP="$TEST_TMP/deb-payload"
+    mkdir -p "$DEB_PAYLOAD_TMP"
+    tar -czf "$TEST_TMP/control.tar.gz" -C "$DEB_FIXTURE_ROOT/DEBIAN" .
+    tar -czf "$TEST_TMP/data.tar.gz" -C "$DEB_FIXTURE_ROOT" --exclude=DEBIAN .
+    printf '2.0\n' > "$TEST_TMP/debian-binary"
+    ( cd "$TEST_TMP" && ar r "$DEB_FIXTURE" debian-binary control.tar.gz data.tar.gz >/dev/null 2>&1 )
     DEB_FIXTURE_HASH="$(sha256sum "$DEB_FIXTURE" | awk '{print $1}')"
 
     DEB_PACK_OUT=""; DEB_PACK_RC=0
-    DEB_PACK_OUT="$(cmd_deb_pack "$DEB_FIXTURE" ulpm-fixture "$DEB_FIXTURE_OUT" 2>&1)" || DEB_PACK_RC=$?
+    DEB_PACK_OUT="$(
+        apt-cache() { return 0; }
+        apt-get() { return 0; }
+        cmd_deb_pack "$DEB_FIXTURE" ulpm-fixture "$DEB_FIXTURE_OUT" 2>&1
+    )" || DEB_PACK_RC=$?
     if (( DEB_PACK_RC == 0 )); then
         pass "convert a Debian fixture"
     else
@@ -1356,7 +1469,7 @@ EOF
         grep -Fq 'maintainer scripts present (NOT executed)' <(cmd_inspect "$DEB_FIXTURE_OUT" 2>&1 || true)
 else
     for _deb_skip in 1 2 3 4 5 6 7 8; do
-        skip "Debian conversion fidelity (dpkg-deb not installed)"
+        skip "Debian conversion fidelity (ar/tar not installed)"
     done
 fi
 

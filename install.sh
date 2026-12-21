@@ -16,10 +16,9 @@ fi
 set -euo pipefail
 
 SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+SCRIPT_DIR=""
 if [ -n "$SCRIPT_PATH" ] && [ -f "$SCRIPT_PATH" ]; then
     SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)"
-else
-    SCRIPT_DIR="$PWD"
 fi
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -48,6 +47,7 @@ REPO="Ruraam/ulpm"
 REF="${ULPM_REF:-main}"
 BASE_URL="https://raw.githubusercontent.com/$REPO/$REF"
 APT_REPO_URL="https://ruraam.github.io/ulpm"
+SHA256SUMS_PIN="${ULPM_SHA256SUMS_SHA256:-}"
 
 print_banner() {
     local term_cols
@@ -196,6 +196,7 @@ while [ $# -gt 0 ]; do
         --system)                 MODE="system" ;;
         --bin-dir)                shift; BIN_DIR="${1:?--bin-dir needs a directory}" ;;
         --ref)                    shift; REF="${1:?--ref needs a value}" ;;
+        --sums-sha256)            shift; SHA256SUMS_PIN="${1:?--sums-sha256 needs a digest}" ;;
         -y|--yes)                 ASSUME_YES=true ;;
         --no-deps)                INSTALL_DEPS=false ;;
         --with-ulrm)              INSTALL_ULRM=true ;;
@@ -212,6 +213,7 @@ while [ $# -gt 0 ]; do
             echo "  --system        Install system-wide (/usr/local, requires root)"
             echo "  --bin-dir DIR   Custom binary directory"
             echo "  --ref REF       GitHub branch/tag to download from (default: main)"
+            echo "  --sums-sha256 D Pin the SHA-256 of SHA256SUMS (required for network installs)"
             echo "  -y, --yes       Assume yes to all prompts"
             echo "  --no-deps       Do not attempt to install missing host dependencies"
             echo "  --with-ulrm     Install repository manager utility (ulrm)"
@@ -616,6 +618,7 @@ case "$BIN_DIR" in
 esac
 case "$BIN_DIR" in
     *$'\n'*|*$'\r'*|*:*) die "Binary directory contains an unsafe character (newline or colon)." ;;
+    *'"'*|*'$'*|*'`'*|*$'\\'*) die "Binary directory contains a shell-injection character." ;;
 esac
 
 info "Installing ULPM to ${BOLD}$BIN_DIR/ulpm${NC} (Modules: ${BOLD}$LIB_DIR${NC})..."
@@ -679,23 +682,23 @@ mkdir -p "$TMP_DIR/lib"
 FETCHED=()
 
 LOCAL_MAIN=""
-if [ -f "$SCRIPT_DIR/bin/ulpm" ]; then
+if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/bin/ulpm" ]; then
     LOCAL_MAIN="$SCRIPT_DIR/bin/ulpm"
-elif [ -f "$SCRIPT_DIR/ulpm" ]; then
+elif [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/ulpm" ]; then
     LOCAL_MAIN="$SCRIPT_DIR/ulpm"
 fi
 
 LOCAL_ULRM=""
-if [ -f "$SCRIPT_DIR/bin/ulrm" ]; then
+if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/bin/ulrm" ]; then
     LOCAL_ULRM="$SCRIPT_DIR/bin/ulrm"
-elif [ -f "$SCRIPT_DIR/ulrm" ]; then
+elif [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/ulrm" ]; then
     LOCAL_ULRM="$SCRIPT_DIR/ulrm"
 fi
 
 LOCAL_TREE=true
 [ -n "$LOCAL_MAIN" ] || LOCAL_TREE=false
 for m in "${MODULES[@]}"; do
-    [ -f "$SCRIPT_DIR/lib/$m" ] || LOCAL_TREE=false
+    { [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/lib/$m" ]; } || LOCAL_TREE=false
 done
 
 if [ "$LOCAL_TREE" = true ]; then
@@ -715,6 +718,12 @@ if [ "$LOCAL_TREE" = true ]; then
 fi
 
 if [ "$LOCAL_TREE" = false ]; then
+    case "$SHA256SUMS_PIN" in
+        ""|*[!0-9a-fA-F]*)
+            die "Network installation requires the pinned SHA-256 of SHA256SUMS: use --sums-sha256 <64 hex> (or ULPM_SHA256SUMS_SHA256)."
+            ;;
+    esac
+    [ "${#SHA256SUMS_PIN}" -eq 64 ] || die "The pinned SHA256SUMS digest must be 64 hex characters."
     info "Fetching ULPM unified engine and modules from $BASE_URL..."
     curl -fL --progress-bar --retry 2 "$BASE_URL/bin/ulpm" -o "$TMP_DIR/ulpm" \
         || die "Failed to download bin/ulpm from GitHub ($BASE_URL/bin/ulpm)"
@@ -738,33 +747,42 @@ fi
 # ------------------------------------------------------------
 
 if [ "${#FETCHED[@]}" -gt 0 ]; then
-    if ! command -v sha256sum >/dev/null 2>&1; then
-        warn "sha256sum not found: integrity of downloaded files not verified."
-    elif curl -fsSL --retry 2 "$BASE_URL/SHA256SUMS" -o "$TMP_DIR/SHA256SUMS" 2>/dev/null; then
-        info "Verifying checksums (SHA256SUMS)..."
-        for f in "${FETCHED[@]}"; do
-            expected="$(awk -v f="$f" '{n = $2; sub(/^\*/, "", n); if (n == f || n == "./"f) { print $1; exit } }' "$TMP_DIR/SHA256SUMS")"
-            target_local=""
-            if [ -f "$TMP_DIR/$f" ]; then
-                target_local="$TMP_DIR/$f"
-            elif [ -f "$TMP_DIR/${f#bin/}" ]; then
-                target_local="$TMP_DIR/${f#bin/}"
-            elif [ -f "$TMP_DIR/${f##*/}" ]; then
-                target_local="$TMP_DIR/${f##*/}"
-            fi
+    command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required for a verified network install."
 
-            [ -n "$target_local" ] && [ -f "$target_local" ] || die "Internal error locating: $f"
-            actual="$(sha256sum "$target_local" | awk '{print $1}')"
+    case "$SHA256SUMS_PIN" in
+        ""|*[!0-9a-fA-F]*)
+            die "Network installation requires the pinned SHA-256 of SHA256SUMS: use --sums-sha256 <64 hex> (or ULPM_SHA256SUMS_SHA256)."
+            ;;
+    esac
+    [ "${#SHA256SUMS_PIN}" -eq 64 ] || die "The pinned SHA256SUMS digest must be 64 hex characters."
+    SHA256SUMS_PIN="$(printf '%s' "$SHA256SUMS_PIN" | tr 'A-F' 'a-f')"
 
-            if [ -z "$expected" ]; then
-                warn "No checksum entry for $f in SHA256SUMS (skipping)."
-            elif [ "$expected" != "$actual" ]; then
-                die "Checksum mismatch for $f."
-            fi
-        done
-    else
-        warn "Could not fetch SHA256SUMS from $BASE_URL (running in unverified network mode)."
-    fi
+    curl -fsSL --retry 2 "$BASE_URL/SHA256SUMS" -o "$TMP_DIR/SHA256SUMS" \
+        || die "Could not fetch SHA256SUMS; refusing an unverified network install."
+    actual_sums="$(sha256sum "$TMP_DIR/SHA256SUMS" | awk '{print $1}')"
+    [ "$actual_sums" = "$SHA256SUMS_PIN" ] \
+        || die "SHA256SUMS does not match the pinned digest (expected $SHA256SUMS_PIN, got $actual_sums)."
+
+    info "Verifying checksums (SHA256SUMS, pinned)..."
+    for f in "${FETCHED[@]}"; do
+        expected="$(awk -v f="$f" -v b="${f##*/}" '
+            { n = $2; sub(/^\*/, "", n); sub(/^\.\//, "", n)
+              if (n == f || n == b) { print $1; exit } }
+        ' "$TMP_DIR/SHA256SUMS")"
+        target_local=""
+        if [ -f "$TMP_DIR/$f" ]; then
+            target_local="$TMP_DIR/$f"
+        elif [ -f "$TMP_DIR/${f#bin/}" ]; then
+            target_local="$TMP_DIR/${f#bin/}"
+        elif [ -f "$TMP_DIR/${f##*/}" ]; then
+            target_local="$TMP_DIR/${f##*/}"
+        fi
+
+        [ -n "$target_local" ] && [ -f "$target_local" ] || die "Internal error locating: $f"
+        [ -n "$expected" ] || die "No checksum entry for $f in the pinned SHA256SUMS."
+        actual="$(sha256sum "$target_local" | awk '{print $1}')"
+        [ "$expected" = "$actual" ] || die "Checksum mismatch for $f (expected $expected, got $actual)."
+    done
 fi
 
 # ------------------------------------------------------------
@@ -828,7 +846,7 @@ add_path_line() {
         {
             echo ""
             echo "# Added by ULPM installer"
-            echo "export PATH=\"$BIN_DIR:\$PATH\""
+            printf "export PATH=%q:\"\$PATH\"\n" "$BIN_DIR"
         } >> "$cfg"
     fi
 }
@@ -842,7 +860,8 @@ if [ "$MODE" = "user" ]; then
         fish)
             cfg="${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/ulpm.fish"
             mkdir -p "$(dirname "$cfg")"
-            echo "fish_add_path -g \"$BIN_DIR\"" > "$cfg"
+            FISH_BIN_DIR="${BIN_DIR//\'/\'\\\'\'}"
+            printf "fish_add_path -g '%s'\n" "$FISH_BIN_DIR" > "$cfg"
             ;;
         zsh)  add_path_line "$HOME/.zshrc" ;;
         bash) add_path_line "$HOME/.bashrc" ;;
