@@ -155,14 +155,15 @@ Any new test must respect these paths. See [Configuration](configuration.md).
 
 ## CI
 
-`.github/workflows/ci.yml` runs on every push and pull request:
+`.github/workflows/ci.yml` runs on every push and pull request with `permissions: contents: read`, a timeout per job and third-party actions pinned by full SHA:
 
 | Job | Steps |
 | :--- | :--- |
-| lint | `bash -n` on all shell files, ShellCheck, then `make check` |
-| tests | Install `openssl jq squashfs-tools`, run `bash tests/run.sh` with `ULPM_REQUIRE_ALL_TESTS=1` |
+| lint (`ubuntu-latest`) | `bash -n` on all shell files, ShellCheck, then `make check` |
+| tests (`ubuntu-amd64`, `ubuntu-arm64`) | Install `bubblewrap openssl jq squashfs-tools make gcc binutils python3`, run `bash tests/run.sh` with `ULPM_REQUIRE_ALL_TESTS=1` |
+| tests-archlinux | Run the suite in an `archlinux:latest` container (non-Debian) with the equivalent toolchain, also with `ULPM_REQUIRE_ALL_TESTS=1` |
 
-Add tools to the CI install step if a new feature requires them.
+The ARM64 leg uses GitHub's hosted `ubuntu-24.04-arm` runner. If that label becomes unavailable for this repository, the job fails visibly; the substitute must be documented (QEMU or a manual ARM64 job), not silently dropped. Add tools to the CI install steps if a new feature requires them.
 
 ## Repository manager (`ulrm`)
 

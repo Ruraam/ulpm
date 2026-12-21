@@ -110,6 +110,27 @@ else
     skip "make targets (make not installed)"
 fi
 
+assert_true "command dispatch: --version" bash "$ROOT_DIR/bin/ulpm" --version
+assert_true "command dispatch: help" bash "$ROOT_DIR/bin/ulpm" help
+assert_false "command dispatch: unknown command fails" \
+    bash "$ROOT_DIR/bin/ulpm" definitely-not-a-command
+
+if command -v make >/dev/null 2>&1; then
+    MAKE_DESTDIR="$TEST_TMP/destdir"
+    assert_true "make install succeeds" make -C "$ROOT_DIR" DESTDIR="$MAKE_DESTDIR" install
+    assert_true "make install installs the binary" \
+        test -f "$MAKE_DESTDIR/usr/local/share/ulpm/bin/ulpm"
+    assert_true "make install installs a module" \
+        test -f "$MAKE_DESTDIR/usr/local/share/ulpm/lib/utils.sh"
+    assert_true "make uninstall succeeds" make -C "$ROOT_DIR" DESTDIR="$MAKE_DESTDIR" uninstall
+    assert_false "make uninstall removes the installed tree" \
+        test -e "$MAKE_DESTDIR/usr/local/share/ulpm"
+else
+    for _make_skip in 1 2 3 4 5; do
+        skip "make install/uninstall (make not installed)"
+    done
+fi
+
 # Identifier validation
 for bad_name in '' '.' '..' 'a/b' 'a|b' '-unsafe' $'a\nb'; do
     assert_false "reject unsafe app name '${bad_name//$'\n'/\\n}'" is_safe_app_name "$bad_name"
@@ -1346,7 +1367,7 @@ assert_false "plan entry mismatch: type" \
 assert_false "plan entry mismatch: dependencies" \
     manifest_matches_plan_entry "$PLAN_MANIFEST" "$(jq -c '.dependencies=[]' <<< "$PLAN_ENTRY_OK")"
 
-if command -v dpkg-deb >/dev/null 2>&1; then
+if command -v ar >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
     DEB_FIXTURE_ROOT="$TEST_TMP/deb-fixture"
     DEB_FIXTURE="$TEST_TMP/ulpm-fixture_1:2.0-1_all.deb"
     DEB_FIXTURE_OUT="$TEST_TMP/ulpm-fixture.lpk"
@@ -1365,11 +1386,20 @@ EOF
     chmod 755 "$DEB_FIXTURE_ROOT/DEBIAN/preinst"
     printf '#!/bin/sh\nexit 0\n' > "$DEB_FIXTURE_ROOT/usr/bin/ulpm-fixture"
     chmod 755 "$DEB_FIXTURE_ROOT/usr/bin/ulpm-fixture"
-    dpkg-deb --build "$DEB_FIXTURE_ROOT" "$DEB_FIXTURE" >/dev/null 2>&1
+    DEB_PAYLOAD_TMP="$TEST_TMP/deb-payload"
+    mkdir -p "$DEB_PAYLOAD_TMP"
+    tar -czf "$TEST_TMP/control.tar.gz" -C "$DEB_FIXTURE_ROOT/DEBIAN" .
+    tar -czf "$TEST_TMP/data.tar.gz" -C "$DEB_FIXTURE_ROOT" --exclude=DEBIAN .
+    printf '2.0\n' > "$TEST_TMP/debian-binary"
+    ( cd "$TEST_TMP" && ar r "$DEB_FIXTURE" debian-binary control.tar.gz data.tar.gz >/dev/null 2>&1 )
     DEB_FIXTURE_HASH="$(sha256sum "$DEB_FIXTURE" | awk '{print $1}')"
 
     DEB_PACK_OUT=""; DEB_PACK_RC=0
-    DEB_PACK_OUT="$(cmd_deb_pack "$DEB_FIXTURE" ulpm-fixture "$DEB_FIXTURE_OUT" 2>&1)" || DEB_PACK_RC=$?
+    DEB_PACK_OUT="$(
+        apt-cache() { return 0; }
+        apt-get() { return 0; }
+        cmd_deb_pack "$DEB_FIXTURE" ulpm-fixture "$DEB_FIXTURE_OUT" 2>&1
+    )" || DEB_PACK_RC=$?
     if (( DEB_PACK_RC == 0 )); then
         pass "convert a Debian fixture"
     else
@@ -1392,7 +1422,7 @@ EOF
         grep -Fq 'maintainer scripts present (NOT executed)' <(cmd_inspect "$DEB_FIXTURE_OUT" 2>&1 || true)
 else
     for _deb_skip in 1 2 3 4 5 6 7 8; do
-        skip "Debian conversion fidelity (dpkg-deb not installed)"
+        skip "Debian conversion fidelity (ar/tar not installed)"
     done
 fi
 
