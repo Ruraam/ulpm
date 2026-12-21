@@ -4,11 +4,15 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Bash syntax
         run: |
           for file in bin/* lib/*.sh install.sh tests/*.sh; do
@@ -23,14 +27,41 @@ jobs:
         run: make check
 
   tests:
-    runs-on: ubuntu-latest
+    name: tests (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ubuntu-amd64
+            os: ubuntu-latest
+          - name: ubuntu-arm64
+            os: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap openssl jq squashfs-tools
+          sudo apt-get install -y bubblewrap openssl jq squashfs-tools make gcc binutils python3
       - name: Run test suite
         env:
           ULPM_REQUIRE_ALL_TESTS: "1"
         run: bash tests/run.sh
+
+  tests-archlinux:
+    name: tests (archlinux, non-Debian)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Run tests in Arch Linux
+        env:
+          ULPM_REQUIRE_ALL_TESTS: "1"
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e ULPM_REQUIRE_ALL_TESTS=1 archlinux:latest bash -c '
+            pacman -Sy --noconfirm --needed \
+              bash coreutils findutils grep sed gawk tar gzip diffutils util-linux \
+              jq openssl squashfs-tools bubblewrap python gcc make binutils file zstd xz
+            bash tests/run.sh
+          '

@@ -465,7 +465,10 @@ _deps_resolve_plan() {
         id="$(jq -r '.id' <<< "$row")"
         constraint="$(_deps_join_constraints "${cons[$id]:-}")"
         jq -c --arg constraint "$constraint" \
-            '. + {constraint:$constraint} | {id,name,version,arch,repo,file,sha256,constraint}' <<< "$row"
+            '. + {constraint:$constraint}
+             | {id,name,version,arch,repo,file,sha256,constraint,
+                type:(.type // "app"), dependencies:(.dependencies // []),
+                runtime:(.runtime // null), runtime_abi:(.runtime_abi // null)}' <<< "$row"
     done
 }
 

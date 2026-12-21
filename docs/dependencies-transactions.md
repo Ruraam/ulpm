@@ -41,7 +41,16 @@ ulpm pack ./app app app_amd64.lpk 1.0.0 \
 
 ## Version comparison
 
-If `dpkg` is available, ULPM uses `dpkg --compare-versions` for Debian-compatible ordering. Otherwise it uses an internal numeric/alphanumeric comparison that understands epoch prefixes and segments separated by `.`, `-` or `+`.
+ULPM defines one deterministic total order, identical on every host (no `dpkg`, `sort -V` or locale dependency):
+
+1. Compare the Debian-style epoch numerically (`1:2.0` > `0:99`); a missing epoch is zero.
+2. Tokenize the remainder into digit runs, letter runs and `~`; separators `.`, `-`, `+` and `_` are boundaries.
+3. `~` sorts before end-of-string, which sorts before any other token.
+4. Digit runs compare numerically; letter runs compare lexicographically with a fixed C locale.
+
+Examples: `1.0~rc1 < 1.0 < 1.0a`, `1.0-2 > 1.0-1`, `1.10 > 1.9`, `1:0 > 0:99`, and `1.0+1 == 1.0_1`.
+
+The same comparator is used by dependency resolution, index selection, revocation checks and downgrade policy. The test matrix lives in `tests/run.sh`.
 
 For reproducible behavior across hosts, prefer simple versions such as `1.2.3`.
 
