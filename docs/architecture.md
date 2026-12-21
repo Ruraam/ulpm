@@ -164,15 +164,26 @@ Shared runtimes are resolved by the four-axis matrix `id/version/arch/abi` under
 
 ## Testing
 
-`tests/run.sh` is a self-contained integration suite (34 tests) covering signatures, manifests, packing, repositories, dependency parsing, transactions, sandbox argument generation and utility functions. It does not require network access except for optional crates and runs with fakes for external tools.
+`tests/run.sh` is a self-contained integration suite of several hundred tests covering signatures, manifest validation, permissions/consent, sandbox argument generation (with fake Bubblewrap), repositories/index freshness and revocation, dependency plans, transactions and WAL recovery, bounded extraction, rootfs packaging, Debian conversion, installer safety and utility functions. The exact count is printed by each run. It does not require network access and uses fakes for external tools where appropriate.
 
-CI runs ShellCheck and the test suite. See [Development](development.md).
+CI runs ShellCheck, `make check` and the suite on Ubuntu amd64/ARM64 and on Arch Linux. See [Development](development.md).
 
 ## Design constraints
 
-- POSIX-heavy environments only; GNU coreutils are assumed where called.
-- No resident process and no root privileges.
+- Linux with Bash and the documented tool dependencies; GNU coreutils are assumed where called.
+- No resident process. Root privileges are not required for the default user layout; a system-wide layout is optional.
 - All state is per-user and XDG-compliant.
+
+## Accepted technical debt
+
+These are deliberate boundaries, with a criterion to reopen:
+
+- **Standalone logging duplication** in `install.sh` and `bin/ulrm`: they must run before or without the installed engine. Reopen if a shared bootstrap module is shipped with both.
+- **Desktop integration and completion** exist in `install.sh` and in `lib/manage.sh`/`lib/utils.sh`. Reopen if the installer starts sourcing the installed engine for those steps.
+- **Module and command lists** are repeated in `bin/ulpm`, `install.sh`, completions and documentation. Reopen if they are generated from one manifest.
+- **`lib/manage.sh`/`lib/utils.sh` density**: no big-bang split. Reopen when a responsibility has independent tests and a stable interface.
+- **Masked failures**: durability failures in the transaction/WAL path, `durable_write` and `installed.db` updates are reported. Remaining `|| true`/`2>/dev/null` are best-effort UI/cache/cleanup, optional-tool probes, or direct sync calls in crypto key setup and repository cache; any that touches declared durable state is a bug and must be reopened.
+- **C/D hardening items from the post-P0 audit**: no concrete list is attached to #18, so they are reclassified to a follow-up. Reopen when the findings are enumerated.
 - External tools (`bwrap`, `mksquashfs`, `unsquashfs`, `openssl`, `jq`, `curl`) are required at the point of use, not at startup.
 - Package format compatibility is enforced by `format_version` with a current maximum of `5`.
 

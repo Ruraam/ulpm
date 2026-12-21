@@ -111,6 +111,9 @@ else
 fi
 
 # Identifier validation
+assert_true "bin/ulpm is executable in the tree" test -x "$ROOT_DIR/bin/ulpm"
+assert_true "bin/ulrm is executable in the tree" test -x "$ROOT_DIR/bin/ulrm"
+assert_true "install.sh is executable in the tree" test -x "$ROOT_DIR/install.sh"
 for bad_name in '' '.' '..' 'a/b' 'a|b' '-unsafe' $'a\nb'; do
     assert_false "reject unsafe app name '${bad_name//$'\n'/\\n}'" is_safe_app_name "$bad_name"
 done
@@ -1620,6 +1623,13 @@ assert_true "store database entry with fingerprint" \
     _db_upsert_entry "$DB_FILE" 'io.lpk.demo' 'demo' '1.0.0' 'local' "$FP"
 assert_eq "read stored publisher fingerprint" "$FP" \
     "$(_db_get_publisher_fingerprint "$DB_FILE" 'io.lpk.demo' 'demo')"
+
+DB_SYNC_FAIL="$TEST_TMP/db-sync-fail.db"
+DB_SYNC_RC=0
+( sync_file() { return 1; }; _db_upsert_entry "$DB_SYNC_FAIL" 'io.lpk.sync' 'sync' '1.0' local "$FP" ) >/dev/null 2>&1 || DB_SYNC_RC=$?
+assert_eq "database write reports a sync failure" "1" "$DB_SYNC_RC"
+assert_false "failed database sync does not commit the entry" \
+    grep -Fq 'io.lpk.sync' "$DB_SYNC_FAIL" 2>/dev/null
 
 printf '%s\n' 'io.lpk.legacy|legacy|0.9.0|1700000000|local' > "$TEST_TMP/legacy.db"
 assert_false "legacy 5-field entry has no fingerprint" \

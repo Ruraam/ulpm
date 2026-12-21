@@ -3,7 +3,7 @@
 <h1>ULPM - Universal Linux Package Manager & Autonomous Containerized Bundle Engine</h1>
 
 
-<p><strong><b><em>Lightweight, rootless, zero-daemon, sandboxed application runtime for any Linux system.</b></em></strong></p>
+<p><strong><b><em>Lightweight, rootless-by-default, zero-daemon, sandboxed application runtime for Linux systems with Bash, GNU coreutils and the documented dependencies.</b></em></strong></p>
 
 [![License: GPLv3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Format](https://img.shields.io/badge/Format-.lpk%20v5-orange.svg)](#-architecture--sandbox-model)
@@ -35,13 +35,13 @@
 
 **ULPM** is a minimalist, modern package manager designed to bridge the gap between traditional system packages (`.deb`, `.rpm`, `.AppImage`) and massive monolithic runtimes (Flatpak, Snap).
 
-It packages applications into **`.lpk`** (*Linux Package Kit*) files—autonomous, read-only SquashFS images compressed with modern **Zstandard (zstd)** and runs them via native Linux user namespaces (**Bubblewrap**) with **zero system overhead**.
+It packages applications into **`.lpk`** (*Linux Package Kit*) files—autonomous, read-only SquashFS images compressed with modern **Zstandard (zstd)** and runs them via native Linux user namespaces (**Bubblewrap**) without a resident daemon; sandbox startup is the only runtime cost.
 
 ### Why ULPM?
 
 - 🚫 **Zero Daemon:** No background services consuming memory or disk I/O.
 
-- 👤 **100% Rootless:** Install, build, update, and run applications entirely in user-space (`~/.local/share/ulpm`). No `sudo` required.
+- 👤 **Rootless by default:** Install, build, update, and run applications in user-space (`~/.local/share/ulpm`). No `sudo` is required for the user layout; a system-wide layout is optional.
 
 - 🛡️ **Declarative Hardened Sandbox:** Fine-grained permission model (Manifest v5), isolated filesystem, restricted `/etc` view, filtered session D-Bus (`xdg-dbus-proxy`), separate XDG directories (`~/.var/app/<app_id>`), and strict capability dropping (`--cap-drop ALL`).
 
@@ -73,11 +73,11 @@ It packages applications into **`.lpk`** (*Linux Package Kit*) files—autonomou
 
 ## 📊 Comparison
 
-| Feature | Snap | Flatpak | AppImage | **ULPM (.lpk v6.0)** |
+| Feature | Snap | Flatpak | AppImage | **ULPM (.lpk v5)** |
 | :--- | :---: | :---: | :---: | :---: |
 | **Daemonless** | ❌ (snapd required) | ✔️ | ✔️ | ✔️ **Yes** |
 | **Rootless Install** | ❌ (requires root) | ⚠️ (partial) | ✔️ | ✔️ **Full user-space** |
-| **Runtime Overhead** | ⚠️ Heavy startup | ⚠️ Runtimes required | ✔️ Low | 🚀 **Near-zero** |
+| **Runtime Overhead** | ⚠️ Heavy startup | ⚠️ Runtimes required | ✔️ Low | 🚀 **No daemon; sandbox startup only** |
 | **Atomic Multi-Package WAL** | ❌ No | ❌No | ❌ No | 🛡️ **Yes (Full LIFO Rollback)** |
 | **State Snapshots & Rollback** | ⚠️ Partial | ❌ CLI complex | ❌ No | ⏪ **Native (`ulpm rollback`)** |
 | **DAG Dependency Resolution** | ❌ Flat runtimes | ❌ Flat runtimes | ❌ None| 🌿 **Native SemVer DAG** |
