@@ -132,9 +132,9 @@ _db_upsert_entry() {
     }
     db_mode="$(stat -c '%a' -- "$db_file" 2>/dev/null || stat -f '%Lp' -- "$db_file" 2>/dev/null || printf '600')"
     chmod "$db_mode" "$db_tmp" 2>/dev/null || true
-    sync_file "$db_tmp" 2>/dev/null || true
+    sync_file "$db_tmp" || { rm -f -- "$db_tmp"; return 1; }
     mv -f -- "$db_tmp" "$db_file" || { rm -f -- "$db_tmp"; return 1; }
-    sync_dir "$db_dir" 2>/dev/null || true
+    sync_dir "$db_dir" || return 1
 }
 
 _db_delete_entry() {
@@ -147,9 +147,9 @@ _db_delete_entry() {
         rm -f -- "$db_tmp"
         return 1
     }
-    sync_file "$db_tmp" 2>/dev/null || true
+    sync_file "$db_tmp" || { rm -f -- "$db_tmp"; return 1; }
     mv -f -- "$db_tmp" "$db_file" || { rm -f -- "$db_tmp"; return 1; }
-    sync_dir "$db_dir" 2>/dev/null || true
+    sync_dir "$db_dir" || return 1
 }
 
 _manage_resolve_installed_lpk() {
