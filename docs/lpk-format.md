@@ -250,6 +250,14 @@ For application packages, `ulpm pack` uses the host dynamic loader to resolve `D
 
 Disable bundling with `--no-scan`, `--fast`, or `ULPM_NO_SCAN=1`. Bundling is automatically skipped for rootfs packages.
 
+## Deferred schema decisions
+
+These are deliberately not implemented in the current format; each has a reopening criterion:
+
+- **Provenance beyond conversion**: `provenance` only records how ULPM converted a package (converter, source, upstream hash, Debian metadata). It is not an upstream signature or SBOM. Reopen when an upstream signing/SBOM channel is available and verifiable.
+- **Code/config/data separation and migration**: the manifest does not declare separate code/config/data/cache roots or a data-migration step. Reopen when an application format needs ULPM to migrate user data across upgrades.
+- **Host capability requirements**: permissions describe sandbox access, not required host services (GPU driver version, kernel features, portals). Reopen when a package needs a capability that cannot be expressed by the existing permission model.
+
 ## Related documents
 
 - [Packaging](packaging.md)

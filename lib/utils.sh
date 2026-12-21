@@ -388,6 +388,39 @@ _ulpm_canonical_version() {
     printf '%s\n' "$v"
 }
 
+# Deterministic ULPM version order: epoch, then tokenized upstream/revision.
+# Tokens are digit runs, letter runs and '~'. Separators (. - + _) are boundaries.
+# Order: '~' < end-of-string < any other token; digit runs compare numerically,
+# letter/other runs lexicographically. Documented in docs/dependencies-transactions.md.
+_ulpm_version_tokens() {
+    local v="${1:-}" token="" c i
+    for ((i = 0; i < ${#v}; i++)); do
+        c="${v:i:1}"
+        case "$c" in
+            '~')
+                [[ -z "$token" ]] || { printf '%s\n' "$token"; token=""; }
+                printf '~\n'
+                ;;
+            [0-9])
+                if [[ -n "$token" && ! "$token" =~ ^[0-9]+$ ]]; then
+                    printf '%s\n' "$token"; token=""
+                fi
+                token+="$c"
+                ;;
+            [A-Za-z])
+                if [[ -n "$token" && ! "$token" =~ ^[A-Za-z]+$ ]]; then
+                    printf '%s\n' "$token"; token=""
+                fi
+                token+="$c"
+                ;;
+            *)
+                [[ -z "$token" ]] || { printf '%s\n' "$token"; token=""; }
+                ;;
+        esac
+    done
+    [[ -z "$token" ]] || printf '%s\n' "$token"
+}
+
 semver_compare() {
     local v1="${1:-0}" v2="${2:-0}" e1=0 e2=0
     if [[ "$v1" == "$v2" ]]; then
@@ -401,51 +434,34 @@ semver_compare() {
     if (( e1 > e2 )); then return 1; fi
     if (( e1 < e2 )); then return 2; fi
 
-    if command -v dpkg >/dev/null 2>&1; then
-        if dpkg --compare-versions "$v1" eq "$v2"; then return 0; fi
-        if dpkg --compare-versions "$v1" gt "$v2"; then return 1; fi
-        return 2
-    fi
-
-    local -a ver1 ver2
-    local old_ifs="$IFS"
-    IFS='.-+' read -r -a ver1 <<< "$v1"
-    IFS='.-+' read -r -a ver2 <<< "$v2"
-    IFS="$old_ifs"
-
+    local -a ver1=() ver2=()
+    mapfile -t ver1 < <(_ulpm_version_tokens "$v1")
+    mapfile -t ver2 < <(_ulpm_version_tokens "$v2")
     local max_len="${#ver1[@]}"
     (( ${#ver2[@]} > max_len )) && max_len="${#ver2[@]}"
-
-    local i p1 p2 clean1 clean2
-    for ((i=0; i<max_len; i++)); do
-        p1="${ver1[i]:-0}"
-        p2="${ver2[i]:-0}"
-
-        if [[ "$p1" == "$p2" ]]; then
-            continue
+    local i t1 t2 r1 r2 c1 c2
+    local LC_ALL=C
+    for ((i = 0; i < max_len; i++)); do
+        t1="${ver1[i]:-}"
+        t2="${ver2[i]:-}"
+        [[ "$t1" == "$t2" ]] && continue
+        r1=2; r2=2
+        [[ "$t1" == "~" ]] && r1=0
+        [[ "$t2" == "~" ]] && r2=0
+        [[ -z "$t1" ]] && r1=1
+        [[ -z "$t2" ]] && r2=1
+        if (( r1 != r2 )); then
+            (( r1 < r2 )) && return 2 || return 1
         fi
-
-        clean1="${p1//[^0-9]/}"
-        clean2="${p2//[^0-9]/}"
-
-        if [[ -n "$clean1" && -n "$clean2" && "$p1" =~ ^[0-9]+$ && "$p2" =~ ^[0-9]+$ ]]; then
-            if (( ${#clean1} > ${#clean2} )); then
-                return 1
-            elif (( ${#clean1} < ${#clean2} )); then
-                return 2
-            fi
-            if [[ "$clean1" > "$clean2" ]]; then
-                return 1
-            elif [[ "$clean1" < "$clean2" ]]; then
-                return 2
-            fi
-        else
-            if [[ "$p1" > "$p2" ]]; then
-                return 1
-            else
-                return 2
+        if [[ "$t1" =~ ^[0-9]+$ && "$t2" =~ ^[0-9]+$ ]]; then
+            c1="$t1"; c2="$t2"
+            while [[ "$c1" == 0* && ${#c1} -gt 1 ]]; do c1="${c1#0}"; done
+            while [[ "$c2" == 0* && ${#c2} -gt 1 ]]; do c2="${c2#0}"; done
+            if (( ${#c1} != ${#c2} )); then
+                (( ${#c1} > ${#c2} )) && return 1 || return 2
             fi
         fi
+        if [[ "$t1" > "$t2" ]]; then return 1; else return 2; fi
     done
     return 0
 }

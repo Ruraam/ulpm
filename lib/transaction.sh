@@ -540,7 +540,7 @@ cmd_transaction() {
     done <<< "$plan_json"
 
     local -a TXN_IDS=() TXN_NAMES=() TXN_EXISTED=() PKG_FILES=() PKG_REPOS=() PKG_VERSIONS=()
-    local entry id repo name version file hash base pkg got manifest_raw manifest_id manifest_version existing_name constraint
+    local entry id repo name version file hash base pkg got manifest_raw manifest_version existing_name constraint
 
     if (( ${#plan[@]} == 0 )); then
         info 'Nothing to install: all requested packages and dependencies are already satisfied.'
@@ -559,8 +559,7 @@ cmd_transaction() {
         file="$(jq -r '.file' <<< "$entry")"
         hash="$(jq -r '.sha256' <<< "$entry")"
         constraint="$(jq -r '.constraint // "*"' <<< "$entry")"
-        local entry_arch installed_v cmp_down=0
-        entry_arch="$(jq -r '.arch // "all"' <<< "$entry")"
+        local installed_v cmp_down=0
         installed_v="$(_deps_installed_version "$id" 2>/dev/null || true)"
         if [[ -n "$installed_v" && "$installed_v" != "$version" ]]; then
             semver_compare "$installed_v" "$version" || cmp_down=$?
@@ -635,35 +634,15 @@ cmd_transaction() {
             error "Signed package '$id' has an invalid manifest."
             return 1
         fi
-        local manifest_name manifest_arch entry_name entry_arch
-        manifest_name="$(jq -r '.name // empty' <<< "$manifest_raw")"
-        manifest_arch="$(jq -r '.arch // "all"' <<< "$manifest_raw")"
-        entry_name="$(jq -r '.name // empty' <<< "$entry")"
-        entry_arch="$(jq -r '.arch // empty' <<< "$entry")"
-        if [[ -n "$entry_name" && "$manifest_name" != "$entry_name" ]]; then
-            rm -rf -- "$work" "$snap"
-            release_lock
-            error "Signed package name '$manifest_name' does not match the resolved plan ('$entry_name') for '$id'."
-            return 1
-        fi
-        if [[ -n "$entry_arch" && \
-              "$(normalize_arch_name "$manifest_arch")" != "$(normalize_arch_name "$entry_arch")" ]]; then
-            rm -rf -- "$work" "$snap"
-            release_lock
-            error "Signed package architecture '$manifest_arch' does not match the resolved plan ('$entry_arch') for '$id'."
-            return 1
-        fi
-        manifest_id="$(jq -r '.id // empty' <<< "$manifest_raw" 2>/dev/null || true)"
-        manifest_version="$(_ulpm_canonical_version "$(jq -r '.version // empty' <<< "$manifest_raw" 2>/dev/null || true)")"
-
-        [[ "$manifest_id" == "$id" && "$manifest_version" == "$version" ]] || {
-            rm -rf -- "$work"
-            release_lock
-            error "Signed package metadata does not match repository index for '$id'."
-            return 1
-        }
-        local manifest_signer
+        local manifest_signer manifest_arch manifest_version
         manifest_signer="$(package_publisher_fingerprint "$pkg" 2>/dev/null || true)"
+        if ! manifest_matches_plan_entry "$manifest_raw" "$entry"; then
+            rm -rf -- "$work" "$snap"
+            release_lock
+            return 1
+        fi
+        manifest_arch="$(jq -r '.arch // "all"' <<< "$manifest_raw")"
+        manifest_version="$(_ulpm_canonical_version "$(jq -r '.version // empty' <<< "$manifest_raw")")"
         if ! _manage_assert_name_owner "$db" "$name" "$id" "$manifest_signer"; then
             rm -rf -- "$work" "$snap"
             release_lock
@@ -676,8 +655,6 @@ cmd_transaction() {
             error "Signed package '$id' version $manifest_version does not satisfy the resolved constraint [$constraint]."
             return 1
         fi
-        local manifest_signer
-        manifest_signer="$(package_publisher_fingerprint "$pkg" 2>/dev/null || true)"
         if _ulpm_key_is_revoked "$manifest_signer"; then
             rm -rf -- "$work" "$snap"
             release_lock

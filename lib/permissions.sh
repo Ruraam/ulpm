@@ -33,8 +33,10 @@ _ulpm_permissions_normalize() {
         def strarray($v; $label):
             (if $v == null then [] else $v end) as $x |
             if ($x | type) != "array" then error($label + " must be an array")
-            elif ($x | all(.[]; type == "string" and length > 0)) then $x
-            else error($label + " must contain non-empty strings") end;
+            elif ($x | length) > 256 then error($label + " has more than 256 entries")
+            elif ($x | any(.[]; type != "string" or length == 0)) then error($label + " must contain non-empty strings")
+            elif ($x | any(.[]; length > 255)) then error($label + " entries must be at most 255 characters")
+            else $x end;
         . as $m |
         ($m.permissions // null) as $p0 |
         ($p0 // {}) as $p |
@@ -57,6 +59,7 @@ _ulpm_permissions_normalize() {
         elif ($extra_sess | length) > 0 then error("permissions.dbus.session: unknown field(s): " + ($extra_sess | join(", ")))
         elif ($extra_ipc | length) > 0 then error("permissions.ipc: unknown field(s): " + ($extra_ipc | join(", ")))
         elif ($custom | type) != "array" then error("permissions.filesystem.custom must be an array")
+        elif ($custom | length) > 256 then error("permissions.filesystem.custom has more than 256 entries")
         elif ($custom | any(.[]; (type != "object")
                 or ((.path | type) != "string")
                 or ((.mode | type) != "string")
@@ -114,6 +117,10 @@ _ulpm_permissions_normalize() {
     for ((i = 0; i < count; i++)); do
         c_path="$(jq -r --argjson i "$i" '.filesystem.custom[$i].path' <<< "$normalized")"
         c_mode="$(jq -r --argjson i "$i" '.filesystem.custom[$i].mode' <<< "$normalized")"
+        [[ ${#c_path} -le 4096 ]] || {
+            error "Custom bind path exceeds 4096 characters."
+            return 1
+        }
         _ulpm_valid_bind_dest "$c_path" || {
             error "Unsafe custom bind path: '$c_path'"
             return 1
