@@ -89,7 +89,8 @@ Dependency installation plan (dependencies first):
 Each plan entry is typed and immutable:
 
 ```text
-(id, version, arch, repo, file, sha256, constraint)
+(id, name, version, arch, repo, file, sha256, constraint,
+ type, dependencies, runtime, runtime_abi)
 ```
 
 Resolution behavior:
@@ -126,7 +127,7 @@ This is **not** a single state switch. Packages are committed sequentially, so a
 1. **Refresh**: update repository indexes unless `ULPM_SKIP_REPO_REFRESH=1`.
 2. **Resolve**: build the complete dependencies-first plan (typed entries with version, repository, file, SHA-256 and intersected constraints) and detect cycles.
 3. **Download**: fetch every package named by the plan into a cache workspace.
-4. **Verify**: check SHA-256, signature/trust, manifest ID and version against the plan entry (and its constraint), plus installation-name collisions. The index is not consulted again to re-select a package.
+4. **Verify**: check SHA-256, signature/trust, and the signed manifest metadata (id, name, version, arch, type, dependencies, runtime, runtime_abi) against the plan entry and its constraint, plus installation-name collisions. The index is not consulted again to re-select a package.
 5. **Snapshot**: copy the affected installed state into durable storage (see below) and record whether `installed.db` and the history directory existed.
 6. **Journal**: write the snapshot metadata durably, validate it, then write the WAL entry.
 7. **Commit**: install each package in order with `ULPM_TRANSACTION_ACTIVE=1`.

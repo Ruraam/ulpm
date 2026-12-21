@@ -142,8 +142,10 @@ The official installer auto-detects your environment, resolves dependencies acro
 
 #### Run Installation Dashboard
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Ruraam/ulpm/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Ruraam/ulpm/main/install.sh \
+  | bash -s -- --sums-sha256 <64-hex-digest>
 ```
+`<64-hex-digest>` is the SHA-256 of `SHA256SUMS`, obtained out of band. Network installs without it are refused. See [Installation](docs/installation.md) for details.
 >[!NOTE]
 > Choice in Dashboard:
 >

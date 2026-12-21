@@ -37,24 +37,22 @@ Packages must match the host architecture or declare `arch: "all"`.
 
 ## Install with the official installer
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/Ruraam/ulpm/main/install.sh | bash
-```
-
-The installer provides an interactive menu:
-
-1. **Rootless installation** in `~/.local/bin/ulpm`
-2. **System-wide installation** in `/usr/local/bin/ulpm` (via `sudo`/`doas`)
-3. **APT installation** on Debian/Ubuntu from the signed ULPM repository
-
-When run from a source checkout, it copies the local `bin/` and `lib/` tree from the script's own directory (not `$PWD`). When piped or run remotely, it downloads `$ULPM_REF` (default `main`) and requires the SHA-256 of `SHA256SUMS` to be pinned out of band:
+A network installation must be pinned. Obtain the SHA-256 of `SHA256SUMS` through a channel separate from the download, then run:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Ruraam/ulpm/main/install.sh \
   | bash -s -- --sums-sha256 <64-hex-digest>
 ```
 
-Without `--sums-sha256` (or `ULPM_SHA256SUMS_SHA256`), a network installation is refused before writing anything. The `SHA256SUMS` file must match that pinned digest, and every downloaded module/binary must match its entry. A pipe install never guesses a local source from the current directory.
+The unpinned form `curl ... | bash` is **refused** before anything is written. `--sums-sha256` (or `ULPM_SHA256SUMS_SHA256`) is mandatory for network installs; the downloaded `SHA256SUMS` must match that pinned digest, and every downloaded module/binary must match its entry. A pipe install never guesses a local source from the current directory.
+
+The installer provides an interactive menu:
+
+1. **Rootless installation** in `~/.local/bin/ulpm`
+2. **System-wide installation** in `/usr/local/bin/ulpm` (via `sudo`/`doas`)
+3. **APT installation** on Debian/Ubuntu from the ULPM repository (see the APT section below)
+
+When run from a source checkout, it copies the local `bin/` and `lib/` tree from the script's own directory (not `$PWD`) and does not download anything.
 
 ### Installation layouts
 
