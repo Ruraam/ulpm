@@ -1208,6 +1208,50 @@ else
     skip "converted package provenance in inspect (squashfs-tools not installed)"
 fi
 
+# Installer: pipe mode must not guess a local tree from $PWD
+PIPE_HOME="$TEST_TMP/pipe-home"
+FAKE_INSTALL_TREE="$TEST_TMP/fake-install-tree"
+mkdir -p "$PIPE_HOME" "$FAKE_INSTALL_TREE"
+cp -a "$ROOT_DIR/bin" "$ROOT_DIR/lib" "$FAKE_INSTALL_TREE/" 2>/dev/null || true
+PIPE_RC=0
+(
+    cd "$FAKE_INSTALL_TREE" || exit 1
+    # shellcheck disable=SC2002
+    cat "$ROOT_DIR/install.sh" | HOME="$PIPE_HOME" \
+        XDG_CONFIG_HOME="$PIPE_HOME/.config" XDG_DATA_HOME="$PIPE_HOME/.local/share" \
+        XDG_CACHE_HOME="$PIPE_HOME/.cache" XDG_STATE_HOME="$PIPE_HOME/.local/state" \
+        NO_COLOR=1 bash -s -- --user --yes --no-deps --without-ulrm --no-integrate >/dev/null 2>&1
+) || PIPE_RC=$?
+assert_false "pipe install does not use \$PWD as a local source" test -e "$PIPE_HOME/.local/bin/ulpm"
+assert_eq "pipe install without a pinned checksum is refused" "1" "$PIPE_RC"
+assert_true "installer documents the missing checksum refusal" \
+    grep -Fq 'Network installation requires the pinned SHA-256' "$ROOT_DIR/install.sh"
+
+PIPE_RC=0
+(
+    cd "$FAKE_INSTALL_TREE" || exit 1
+    # shellcheck disable=SC2002
+    cat "$ROOT_DIR/install.sh" | HOME="$PIPE_HOME" \
+        XDG_CONFIG_HOME="$PIPE_HOME/.config" XDG_DATA_HOME="$PIPE_HOME/.local/share" \
+        XDG_CACHE_HOME="$PIPE_HOME/.cache" XDG_STATE_HOME="$PIPE_HOME/.local/state" \
+        NO_COLOR=1 bash -s -- --user --yes --no-deps --without-ulrm --no-integrate --sums-sha256 bad >/dev/null 2>&1
+) || PIPE_RC=$?
+assert_eq "pipe install rejects an invalid checksum pin" "1" "$PIPE_RC"
+
+INJECT_HOME="$TEST_TMP/inject-home"
+INJECT_MARKER="$TEST_TMP/injected-marker"
+mkdir -p "$INJECT_HOME"
+INJECT_RC=0
+HOME="$INJECT_HOME" XDG_CONFIG_HOME="$INJECT_HOME/.config" XDG_DATA_HOME="$INJECT_HOME/.local/share" \
+XDG_CACHE_HOME="$INJECT_HOME/.cache" XDG_STATE_HOME="$INJECT_HOME/.local/state" NO_COLOR=1 \
+    bash "$ROOT_DIR/install.sh" --user --yes --no-deps --without-ulrm --no-integrate \
+        --bin-dir "$TEST_TMP/bin\$(touch $INJECT_MARKER)" >/dev/null 2>&1 || INJECT_RC=$?
+assert_eq "hostile BIN_DIR is refused" "1" "$INJECT_RC"
+assert_false "hostile BIN_DIR never executes" test -e "$INJECT_MARKER"
+
+assert_false "self-update refuses an unsupported install layout" \
+    _self_update_safe_target /opt/unknown/ulpm 'library directory'
+
 # WAL durability and pending-recovery guards (#39)
 TXN39_WAL_DIR="$ULPM_STATE_HOME/wal"
 mkdir -p "$TXN39_WAL_DIR"
