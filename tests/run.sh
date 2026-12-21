@@ -1420,15 +1420,16 @@ if command -v ar >/dev/null 2>&1 && command -v tar >/dev/null 2>&1; then
     DEB_FIXTURE_OUT="$TEST_TMP/ulpm-fixture.lpk"
     mkdir -p "$DEB_FIXTURE_ROOT/DEBIAN" "$DEB_FIXTURE_ROOT/usr/bin"
     chmod 755 "$DEB_FIXTURE_ROOT" "$DEB_FIXTURE_ROOT/DEBIAN"
-    cat > "$DEB_FIXTURE_ROOT/DEBIAN/control" <<'EOF'
-Package: ulpm-fixture
-Version: 1:2.0-1
-Architecture: all
-Maintainer: ULPM Test <test@example.invalid>
-Depends: libdemo (>= 1.0), otherpkg
-Pre-Depends: predemo
-Description: ULPM conversion fixture
-EOF
+    DEB_TEST_RELATIONSHIPS=""
+    if command -v apt-get >/dev/null 2>&1 && command -v apt-cache >/dev/null 2>&1; then
+        DEB_TEST_RELATIONSHIPS=$'Depends: libc6 (>= 2)\nPre-Depends: libc6'
+    fi
+    {
+        printf 'Package: ulpm-fixture\nVersion: 1:2.0-1\nArchitecture: all\n'
+        printf 'Maintainer: ULPM Test <test@example.invalid>\n'
+        [[ -z "$DEB_TEST_RELATIONSHIPS" ]] || printf '%s\n' "$DEB_TEST_RELATIONSHIPS"
+        printf 'Description: ULPM conversion fixture\n'
+    } > "$DEB_FIXTURE_ROOT/DEBIAN/control"
     printf '#!/bin/sh\nexit 0\n' > "$DEB_FIXTURE_ROOT/DEBIAN/preinst"
     chmod 755 "$DEB_FIXTURE_ROOT/DEBIAN/preinst"
     printf '#!/bin/sh\nexit 0\n' > "$DEB_FIXTURE_ROOT/usr/bin/ulpm-fixture"
@@ -1443,8 +1444,11 @@ EOF
 
     DEB_PACK_OUT=""; DEB_PACK_RC=0
     DEB_PACK_OUT="$(
+        # shellcheck disable=SC2317,SC2329
         apt-cache() { return 0; }
+        # shellcheck disable=SC2317,SC2329
         apt-get() { return 0; }
+        timeout() { shift; "$@"; }
         cmd_deb_pack "$DEB_FIXTURE" ulpm-fixture "$DEB_FIXTURE_OUT" 2>&1
     )" || DEB_PACK_RC=$?
     if (( DEB_PACK_RC == 0 )); then
@@ -1461,8 +1465,13 @@ EOF
         "$(jq -r '.provenance.upstream_sha256' <<< "$DEB_MANIFEST")"
     assert_eq "conversion records the origin" "$DEB_FIXTURE" \
         "$(jq -r '.provenance.source' <<< "$DEB_MANIFEST")"
-    assert_true "conversion records Debian dependencies" \
-        jq -e '.provenance.debian_dependencies | index("libdemo (>= 1.0)") != null' <<< "$DEB_MANIFEST"
+    if command -v apt-get >/dev/null 2>&1 && command -v apt-cache >/dev/null 2>&1; then
+        assert_true "conversion records Debian dependencies" \
+            jq -e '.provenance.debian_dependencies | index("libc6 (>= 2)") != null' <<< "$DEB_MANIFEST"
+    else
+        assert_eq "conversion without APT records no Debian dependencies" "0" \
+            "$(jq -r '.provenance.debian_dependencies | length' <<< "$DEB_MANIFEST")"
+    fi
     assert_true "conversion records maintainer scripts" \
         jq -e '.provenance.maintainer_scripts | index("preinst") != null' <<< "$DEB_MANIFEST"
     assert_true "inspect reports the maintainer script presence" \
@@ -1527,6 +1536,93 @@ PACK_FAIL_RC=0
 ( mksquashfs() { return 1; }; _pack_and_seal "$PACK_FAIL_STAGE" "$PACK_FAIL_OUT" 15 ) >/dev/null 2>&1 || PACK_FAIL_RC=$?
 assert_eq "packaging failure is reported" "1" "$PACK_FAIL_RC"
 assert_false "packaging failure leaves no artifact" test -e "$PACK_FAIL_OUT"
+
+# Bounded APT dependency plan (#60)
+_deb60_plan_case() (
+    local sim="$1" root="$TEST_TMP/deb60" edges="${2:-}"
+    rm -rf -- "$root"
+    mkdir -p "$root/build" "$root/dpkg"
+    cat > "$root/dpkg/status" <<'STATUS'
+Package: libc6
+Status: install ok installed
+Architecture: amd64
+Version: 2
+Multi-Arch: same
+Provides: libc-abi (= 1)
+Depends: libc-private
+
+STATUS
+    printf '%s\n' "$edges" > "$root/edges"
+    export DPKG_ADMINDIR="$root/dpkg"
+    _deb_read_control_field() {
+        case "$2" in
+            Package) printf 'primary\n' ;;
+            Version) printf '1.0\n' ;;
+            Architecture) printf 'amd64\n' ;;
+        esac
+    }
+    # shellcheck disable=SC2317,SC2329
+    apt-get() {
+        [[ " $* " == *" --simulate "* ]] && printf '%s\n' "$sim"
+        return 0
+    }
+    apt-cache() {
+        local action="" a
+        for a in "$@"; do
+            [[ "$a" == "show" || "$a" == "depends" ]] && action="$a"
+        done
+        if [[ "$action" == "show" ]]; then
+            local spec="${!#}" name ver
+            name="${spec%%=*}"; ver="${spec#*=}"
+            printf 'Package: %s\nVersion: %s\nArchitecture: all\nSHA256: %s\nSize: 10\n\n' \
+                "$name" "$ver" "$(printf 'a%.0s' {1..64})"
+        elif [[ "$action" == "depends" ]]; then
+            local pkg="${!#}" p d
+            while IFS=$'\t' read -r p d; do
+                [[ "$p" == "$pkg" ]] && printf '  Depends: %s\n' "$d"
+            done < "$root/edges"
+        fi
+    }
+    timeout() { shift; "$@"; }
+    _deb_plan_required_deps "$root/primary.deb" "$root/build"
+)
+DEB60_SIM=$'Inst primary (1.0 local [amd64])\nInst dep-a (1.0 local [all])\nInst dep-a (1.0 local [all])\nInst dep-b (2.0 local [all])'
+assert_true "APT plan resolves transitive dependencies" _deb60_plan_case "$DEB60_SIM"
+assert_eq "APT plan deduplicates packages" "2" \
+    "$(wc -l < "$TEST_TMP/deb60/build/deb-plan.tsv" | tr -d ' ')"
+assert_true "APT plan names host-provided packages" \
+    grep -q '^libc6' "$TEST_TMP/deb60/build/host-packages.tsv"
+
+assert_false "APT plan detects dependency cycles" \
+    _deb60_plan_case $'Inst primary (1.0 local [amd64])\nInst dep-a (1.0 local [all])\nInst dep-b (1.0 local [all])' \
+    $'dep-a\tdep-b\ndep-b\tdep-a'
+assert_false "APT plan enforces the package-count limit" \
+    ULPM_DEB_MAX_PACKAGES=1 _deb60_plan_case "$DEB60_SIM"
+assert_eq "invalid plan limit falls back to the default" "256" "$(_deb_limit nope 256)"
+
+_deb60_download_case() (
+    local root="$TEST_TMP/deb60-dl" hash
+    rm -rf -- "$root"
+    mkdir -p "$root/build" "$root/archive"
+    printf 'payload\n' > "$root/archive/demo.deb"
+    hash="${1:-$(sha256sum "$root/archive/demo.deb" | awk '{print $1}')}"
+    printf 'demo\t1.0\tall\t%s\t%s\n' "$hash" "$(stat -c '%s' "$root/archive/demo.deb")" \
+        > "$root/build/deb-plan.tsv"
+    _deb_read_control_field() {
+        case "$2" in
+            Package) printf 'demo\n' ;;
+            Version) printf '1.0\n' ;;
+            Architecture) printf 'all\n' ;;
+        esac
+    }
+    # shellcheck disable=SC2317,SC2329
+    apt-get() { return 0; }
+    timeout() { shift; "$@"; }
+    _deb_download_required_deps "$root/build/deb-plan.tsv" "$root/archive" "$root/build"
+)
+assert_true "APT download verifies authenticated hashes" _deb60_download_case
+assert_false "APT download rejects a hash mismatch" \
+    _deb60_download_case '0000000000000000000000000000000000000000000000000000000000000000'
 
 # Cryptography, trailer and publisher fingerprint
 if ! command -v openssl >/dev/null 2>&1; then
