@@ -37,6 +37,8 @@ source "$ULPM_LIB_DIR/permissions.sh"
 source "$ULPM_LIB_DIR/manifest.sh"
 # shellcheck source=lib/sandbox.sh
 source "$ULPM_LIB_DIR/sandbox.sh"
+# shellcheck source=lib/run.sh
+source "$ULPM_LIB_DIR/run.sh"
 # shellcheck source=lib/manage.sh
 source "$ULPM_LIB_DIR/manage.sh"
 # shellcheck source=lib/deps.sh
@@ -1528,6 +1530,30 @@ PACK_FAIL_RC=0
 assert_eq "packaging failure is reported" "1" "$PACK_FAIL_RC"
 assert_false "packaging failure leaves no artifact" test -e "$PACK_FAIL_OUT"
 
+# Application argv is preserved exactly
+ARGS_PKG="$TEST_TMP/args-fixture.lpk"
+: > "$ARGS_PKG"
+_capture_run_argv() (
+    local -a captured=()
+    lpk_run_isolated() { captured=("$@"); }
+    cmd_run "$@" >/dev/null 2>&1
+    printf '%q\n' "${captured[@]}"
+)
+assert_eq "run argv with an explicit separator" \
+    "$(printf '%q\n' --no-gui "$ARGS_PKG" --foo -x)" \
+    "$(_capture_run_argv --no-gui "$ARGS_PKG" -- --foo -x)"
+assert_eq "run argv without a separator" \
+    "$(printf '%q\n' --no-gui "$ARGS_PKG" --foo -x)" \
+    "$(_capture_run_argv --no-gui "$ARGS_PKG" --foo -x)"
+assert_eq "run argv preserves empty, spaces, globs and newlines" \
+    "$(printf '%q\n' --no-gui "$ARGS_PKG" "" "two words" '*' $'line1\nline2')" \
+    "$(_capture_run_argv --no-gui "$ARGS_PKG" -- "" "two words" '*' $'line1\nline2')"
+assert_eq "run argv preserves multiple separators" \
+    "$(printf '%q\n' --no-gui "$ARGS_PKG" -- a -- b)" \
+    "$(_capture_run_argv --no-gui "$ARGS_PKG" -- -- a -- b)"
+assert_eq "run argv preserves a user-requested literal --" \
+    "$(printf '%q\n' --no-gui "$ARGS_PKG" --)" \
+    "$(_capture_run_argv --no-gui "$ARGS_PKG" -- --)"
 # Rootfs mount-point preparation and declared-type policy (#61)
 ROOT61="$TEST_TMP/root61"
 mkdir -p "$ROOT61/etc" "$ROOT61/usr/bin"
@@ -1932,6 +1958,16 @@ EOF
             lpk_run_isolated "$@" "$pkg" >/dev/null 2>&1
         )
 
+        _run_cmd_args() (
+            local log="$1" pkg="$2"
+            shift 2
+            is_proot() { return 1; }
+            can_use_fuse() { return 1; }
+            # shellcheck disable=SC2030,SC2031
+            export PATH="$FAKE_BIN:$PATH" ULPM_FAKE_BWRAP_LOG="$log"
+            cmd_run --no-gui "$pkg" "$@" >/dev/null 2>&1
+        )
+
         CONSENT_LOG1="$E2E_DIR/bwrap-no-consent.args"
         _run_fake_sandbox "$CONSENT_LOG1" "$CONSENT_PKG" --no-gui || true
         if grep -Fxq -- '--unshare-net' "$CONSENT_LOG1"; then
@@ -1954,6 +1990,16 @@ EOF
         assert_false "e2e no unconsented media bind" grep -Fq -- '--bind-try /media' "$CONSENT_LOG2"
         assert_false "e2e no unconsented system dbus bind" grep -Fq -- '--bind-try /run/dbus/system_bus_socket' "$CONSENT_LOG2"
         assert_false "e2e no unconsented shared shm" grep -Fq -- '--dev-bind /dev/shm' "$CONSENT_LOG2"
+
+        APP_ARG_LOG="$E2E_DIR/bwrap-app-args.args"
+        _run_cmd_args "$APP_ARG_LOG" "$E2E_P2" -- --dash-arg "two words" || true
+        assert_true "e2e app receives dash arguments" grep -Fxq -- '--dash-arg' "$APP_ARG_LOG"
+        assert_true "e2e app receives arguments with spaces" grep -Fxq -- 'two words' "$APP_ARG_LOG"
+        assert_false "e2e app does not receive an injected --" grep -Fxq -- '--' "$APP_ARG_LOG"
+        APP_ARG_LOG2="$E2E_DIR/bwrap-app-args-literal.args"
+        _run_cmd_args "$APP_ARG_LOG2" "$E2E_P2" -- --dash-arg -- || true
+        assert_eq "e2e app receives exactly the user-requested --" "1" \
+            "$(grep -Fxc -- '--' "$APP_ARG_LOG2" 2>/dev/null || true)"
 
         # app_id is bound to its first publisher, including direct-run.
         _identity_lpk() {
@@ -2045,6 +2091,10 @@ EOF
         ROOTFS_LOG="$E2E_DIR/bwrap-packed-rootfs.args"
         assert_true "e2e run the packed rootfs" \
             _run_fake_sandbox "$ROOTFS_LOG" "$ROOTFS_PKG" --no-gui
+        ROOT_ARG_LOG="$E2E_DIR/bwrap-rootfs-args.args"
+        _run_cmd_args "$ROOT_ARG_LOG" "$ROOTFS_PKG" -- --root-arg || true
+        assert_true "e2e rootfs receives dash arguments" grep -Fxq -- '--root-arg' "$ROOT_ARG_LOG"
+        assert_false "e2e rootfs does not receive an injected --" grep -Fxq -- '--' "$ROOT_ARG_LOG"
 
         # shellcheck disable=SC2016
         assert_true "packed rootfs contains the mount points" \
