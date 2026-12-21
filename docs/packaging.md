@@ -152,7 +152,21 @@ Behavior:
 5. Extracts the archives into a staging root; an extraction failure aborts the conversion.
 6. Creates an `AppRun` that sets `PATH` and `LD_LIBRARY_PATH`.
 7. Removes host-provided core, graphics, audio and display libraries.
-8. Calls `ulpm pack` with `--provenance` recording `deb-pack`, the source URL/path, the SHA-256 of the upstream `.deb`, the Debian dependency list and any maintainer scripts, then bundles remaining libraries and signs the result.
+8. Calls `ulpm pack` with `--provenance` recording `deb-pack`, the source URL/path, the SHA-256 of the upstream `.deb`, the Debian dependency list, maintainer scripts and the concrete downloaded/host package set, then bundles remaining libraries and signs the result.
+
+### Transitive dependency plan
+
+Before downloading anything, ULPM builds an explicit APT plan (simulation only, never a host install):
+
+- Every selected package is listed with its exact version and architecture; alternatives and virtual packages are resolved by APT and recorded as concrete choices.
+- Host-provided packages are modelled from the host dpkg status and named in the plan and provenance. A dependency installed on the build host is not assumed to be available in the target sandbox unless it is in that host model.
+- Duplicate selections are removed and a `tsort` pass rejects dependency cycles.
+- Bounds apply to the plan and to actual download/extraction: `ULPM_DEB_MAX_PACKAGES` (256), `ULPM_DEB_MAX_DOWNLOAD_BYTES` (4 GiB), `ULPM_DEB_MAX_EXTRACTED_BYTES` (8 GiB), `ULPM_DEB_RESOLVE_TIMEOUT` (120 s), `ULPM_DEB_DOWNLOAD_TIMEOUT` (600 s). Exceeding a bound is a named refusal.
+- Each downloaded archive must match the SHA-256 and size from authenticated APT metadata, not just a hash computed after download.
+- An incompatible package architecture is a hard error.
+- The host APT/dpkg state is never changed, no package is installed, and maintainer scripts are never executed. A failure leaves no LPK artifact and the temporary build directory is removed.
+
+The LPK contains the library payloads, but Debian dependencies are still not translated into ULPM dependency IDs in the manifest; that remains a separate subject.
 
 Maintainer scripts (`preinst`, `postinst`, `prerm`, `postrm`) are **never executed**. Their presence is recorded in the manifest and shown by `ulpm inspect`; the converted package will not replay them.
 

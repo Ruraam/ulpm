@@ -272,6 +272,11 @@ Changing the publisher or widening the requested permissions invalidates the rec
 | `ULPM_MANIFEST_MAX_BYTES` | `16 MiB` | Maximum manifest member size |
 | `ULPM_ICON_MAX_BYTES` | `32 MiB` | Maximum icon member size |
 | `ULPM_APPIMAGE_MAX_BYTES` | `8 GiB` | Maximum AppImage source size |
+| `ULPM_DEB_MAX_PACKAGES` | `256` | Maximum packages in a Debian dependency plan |
+| `ULPM_DEB_MAX_DOWNLOAD_BYTES` | `4 GiB` | Maximum planned/downloaded Debian dependency bytes |
+| `ULPM_DEB_MAX_EXTRACTED_BYTES` | `8 GiB` | Maximum extracted Debian payload bytes |
+| `ULPM_DEB_RESOLVE_TIMEOUT` | `120` | APT simulation timeout in seconds |
+| `ULPM_DEB_DOWNLOAD_TIMEOUT` | `600` | Debian dependency download timeout in seconds |
 | `SOURCE_DATE_EPOCH` | `0` | Reproducible timestamps for payload and index |
 | `ULPM_REPO_BASE_URL` | unset | Signed `base_url` embedded in a repository index |
 | `ULPM_REPO_INDEX_EXPIRES` | unset | Signed expiry timestamp embedded in a repository index |

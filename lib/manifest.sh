@@ -105,7 +105,7 @@ manifest_validate_json() {
            else . end)
         | (if has("provenance") then
             (if (.provenance | type) == "object" then
-                ((.provenance | keys) - ["converter","source","upstream_sha256","generated","debian_dependencies","maintainer_scripts"]) as $x
+                ((.provenance | keys) - ["converter","source","upstream_sha256","generated","debian_dependencies","maintainer_scripts","debian_packages","host_packages"]) as $x
                 | if ($x|length) > 0 then bad("provenance: unknown field(s): " + ($x|join(", "))) else . end
              else bad("provenance must be an object") end)
            else . end)
@@ -271,6 +271,33 @@ manifest_validate_json() {
         }
         (( $(jq '.provenance.maintainer_scripts // [] | length' <<< "$raw") <= 4 )) || {
             error "Invalid manifest: too many maintainer scripts recorded."
+            return 1
+        }
+        (( $(jq '.provenance.debian_packages // [] | length' <<< "$raw") <= 512 )) || {
+            error "Invalid manifest: too many recorded Debian packages."
+            return 1
+        }
+        jq -e '
+            all((.provenance.debian_packages // [])[];
+                (keys - ["name","version","arch","sha256","size","role"] | length) == 0
+                and (.name | type == "string" and length > 0)
+                and (.version | type == "string" and length > 0)
+                and (.arch | type == "string" and length > 0)
+                and (.sha256 | type == "string" and test("^[0-9a-f]{64}$"))
+                and ((.size // 0) | type == "number" and . >= 0)
+                and ((.role // "dependency") | . == "primary" or . == "dependency"))
+        ' <<< "$raw" >/dev/null 2>&1 || {
+            error "Invalid manifest: malformed provenance.debian_packages entry."
+            return 1
+        }
+        jq -e '
+            all((.provenance.host_packages // [])[];
+                (keys - ["name","version","arch"] | length) == 0
+                and (.name | type == "string" and length > 0)
+                and (.version | type == "string")
+                and (.arch | type == "string"))
+        ' <<< "$raw" >/dev/null 2>&1 || {
+            error "Invalid manifest: malformed provenance.host_packages entry."
             return 1
         }
         local dep script
