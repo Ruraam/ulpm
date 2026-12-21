@@ -64,7 +64,12 @@ manifest_validate_json() {
 
     jq -e --argjson max "$max_version" '
         def bad($msg): error($msg);
-        . as $m |
+        def depth:
+            if type == "object" or type == "array"
+            then 1 + ([.[]? | depth] | max // 0)
+            else 0 end;
+        (if depth > 16 then bad("manifest nesting exceeds 16 levels") else . end)
+        | . as $m |
         (if has("format_version") then
             (if (.format_version | type == "number" and floor == . and . >= 1 and . <= $max)
              then . else bad("format_version must be an integer between 1 and " + ($max|tostring)) end)
@@ -153,6 +158,13 @@ manifest_validate_json() {
             return 1
         }
     fi
+    [[ ${#exec} -le 1024 ]] || { error "Invalid manifest: exec exceeds 1024 characters."; return 1; }
+    local description
+    description="$(jq -r '.description // empty' <<< "$raw")"
+    [[ ${#description} -le 4096 ]] || { error "Invalid manifest: description exceeds 4096 characters."; return 1; }
+    local dep_count
+    dep_count="$(jq -r '.dependencies // [] | length' <<< "$raw")"
+    (( dep_count <= 512 )) || { error "Invalid manifest: more than 512 dependencies."; return 1; }
     if [[ -n "$arch" ]]; then
         _manifest_arch_known "$arch" || {
             error "Invalid manifest: unknown architecture '$arch'."
@@ -194,6 +206,10 @@ manifest_validate_json() {
     local dep
     while IFS= read -r dep; do
         [[ -n "$dep" ]] || continue
+        [[ ${#dep} -le 1024 ]] || {
+            error "Invalid manifest: dependency declaration exceeds 1024 characters."
+            return 1
+        }
         _manifest_dep_valid "$dep" || {
             error "Invalid manifest: malformed dependency declaration: $dep"
             return 1
@@ -202,7 +218,7 @@ manifest_validate_json() {
 
     local component
     for component in "$runtime" "$runtime_abi" "$abi"; do
-        [[ -z "$component" ]] || _ulpm_valid_runtime_component "$component" || {
+        [[ -z "$component" ]] || { [[ ${#component} -le 128 ]] && _ulpm_valid_runtime_component "$component"; } || {
             error "Invalid manifest: runtime/abi must be a single path component (got '$component')."
             return 1
         }
@@ -241,14 +257,30 @@ manifest_validate_json() {
             error "Invalid manifest: provenance.source must be a non-empty single-line string."
             return 1
         }
+        [[ ${#prov_source} -le 2048 ]] || {
+            error "Invalid manifest: provenance.source exceeds 2048 characters."
+            return 1
+        }
         [[ "$prov_hash" =~ ^[0-9a-f]{64}$ ]] || {
             error "Invalid manifest: provenance.upstream_sha256 must be 64 lowercase hex characters."
+            return 1
+        }
+        (( $(jq '.provenance.debian_dependencies // [] | length' <<< "$raw") <= 512 )) || {
+            error "Invalid manifest: more than 512 Debian dependencies recorded."
+            return 1
+        }
+        (( $(jq '.provenance.maintainer_scripts // [] | length' <<< "$raw") <= 4 )) || {
+            error "Invalid manifest: too many maintainer scripts recorded."
             return 1
         }
         local dep script
         while IFS= read -r dep; do
             [[ -z "$dep" ]] || [[ "$dep" != *$'\n'* && "$dep" != *$'\r'* ]] || {
                 error "Invalid manifest: provenance.debian_dependencies entries must be single-line strings."
+                return 1
+            }
+            [[ ${#dep} -le 512 ]] || {
+                error "Invalid manifest: a recorded Debian dependency exceeds 512 characters."
                 return 1
             }
         done < <(jq -r '.provenance.debian_dependencies[]?' <<< "$raw" 2>/dev/null || true)
@@ -293,4 +325,62 @@ manifest_provenance_summary() {
          then "Debian dependencies recorded (not translated): " + ((.debian_dependencies // []) | join(", "))
          else empty end)
     ' <<< "$raw" 2>/dev/null || true
+}
+
+# Compare a validated manifest with an immutable resolution-plan entry.
+manifest_matches_plan_entry() {
+    local manifest="${1:-}" entry="${2:-}"
+    local m_id m_name m_version m_arch m_type m_runtime m_abi m_deps
+    local e_id e_name e_version e_arch e_type e_runtime e_abi e_deps
+    m_id="$(jq -r '.id // empty' <<< "$manifest")"
+    m_name="$(jq -r '.name // empty' <<< "$manifest")"
+    m_version="$(_ulpm_canonical_version "$(jq -r '.version // empty' <<< "$manifest")")"
+    m_arch="$(normalize_arch_name "$(jq -r '.arch // "all"' <<< "$manifest")")"
+    m_type="$(jq -r '.type // .kind // "app"' <<< "$manifest")"
+    m_runtime="$(jq -r '.runtime // ""' <<< "$manifest")"
+    m_abi="$(jq -r '.runtime_abi // "default"' <<< "$manifest")"
+    m_deps="$(jq -S -c '.dependencies // [] | sort_by(tostring)' <<< "$manifest")"
+
+    e_id="$(jq -r '.id // empty' <<< "$entry")"
+    e_name="$(jq -r '.name // empty' <<< "$entry")"
+    e_version="$(_ulpm_canonical_version "$(jq -r '.version // empty' <<< "$entry")")"
+    e_arch="$(normalize_arch_name "$(jq -r '.arch // "all"' <<< "$entry")")"
+    e_type="$(jq -r '.type // "app"' <<< "$entry")"
+    e_runtime="$(jq -r '.runtime // ""' <<< "$entry")"
+    e_abi="$(jq -r '.runtime_abi // "default"' <<< "$entry")"
+    e_deps="$(jq -S -c '.dependencies // [] | sort_by(tostring)' <<< "$entry")"
+
+    if [[ "$m_id" != "$e_id" ]]; then
+        error "Manifest id '$m_id' does not match the resolved plan ('$e_id')."
+        return 1
+    fi
+    if [[ "$m_name" != "$e_name" ]]; then
+        error "Manifest name '$m_name' does not match the resolved plan ('$e_name')."
+        return 1
+    fi
+    if [[ "$m_version" != "$e_version" ]]; then
+        error "Manifest version '$m_version' does not match the resolved plan ('$e_version')."
+        return 1
+    fi
+    if [[ "$m_arch" != "$e_arch" ]]; then
+        error "Manifest architecture '$m_arch' does not match the resolved plan ('$e_arch')."
+        return 1
+    fi
+    if [[ "$m_type" != "$e_type" ]]; then
+        error "Manifest type '$m_type' does not match the resolved plan ('$e_type')."
+        return 1
+    fi
+    if [[ "$m_runtime" != "$e_runtime" ]]; then
+        error "Manifest runtime '$m_runtime' does not match the resolved plan ('$e_runtime')."
+        return 1
+    fi
+    if [[ "$m_abi" != "$e_abi" ]]; then
+        error "Manifest runtime_abi '$m_abi' does not match the resolved plan ('$e_abi')."
+        return 1
+    fi
+    if [[ "$m_deps" != "$e_deps" ]]; then
+        error "Manifest dependencies do not match the resolved plan."
+        return 1
+    fi
+    return 0
 }
