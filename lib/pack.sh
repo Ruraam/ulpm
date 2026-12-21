@@ -22,6 +22,74 @@ validate_manifest() {
     manifest_validate_file "$manifest" >/dev/null
 }
 
+_pack_is_rootfs_structure() {
+    local root="${1:-}"
+    [[ -n "$root" && -d "$root" && ! -L "$root" ]] || return 1
+    [[ -d "$root/recalbox" ]] && return 0
+    [[ -d "$root/etc" && -d "$root/usr" ]] || return 1
+    [[ -d "$root/bin" || -L "$root/bin" || -d "$root/usr/bin" ]]
+}
+
+# Declared type wins; a conflict is an error, never a silent reclassification.
+_pack_resolve_type() {
+    local declared="${1:-}" structural="${2:-false}"
+    case "$declared" in
+        rootfs|distro|os)
+            [[ "$structural" == "true" ]] || {
+                error "Manifest declares '$declared' but the payload has no rootfs structure (etc + usr + bin)."
+                return 1
+            }
+            printf 'rootfs\n'
+            ;;
+        app)
+            [[ "$structural" == "true" ]] && {
+                error "Manifest declares 'app' but the payload looks like a rootfs; refusing the type conflict."
+                return 1
+            }
+            printf 'app\n'
+            ;;
+        '')
+            [[ "$structural" == "true" ]] && printf 'rootfs\n' || printf 'app\n'
+            ;;
+        *)
+            error "Unknown package type in manifest: $declared"
+            return 1
+            ;;
+    esac
+}
+
+_pack_prepare_rootfs_mountpoints() {
+    local root="${1:-}" path part cur
+    local -a parts=()
+    [[ -n "$root" && -d "$root" && ! -L "$root" ]] || {
+        error "Invalid RootFS staging directory: ${root:-<empty>}"
+        return 1
+    }
+    for path in proc sys dev tmp run var var/tmp home media mnt; do
+        cur="$root"
+        IFS='/' read -r -a parts <<< "$path"
+        for part in "${parts[@]}"; do
+            [[ -n "$part" ]] || continue
+            cur="$cur/$part"
+            if [[ -L "$cur" ]]; then
+                error "RootFS mount point is a symlink: ${cur#"$root"}"
+                return 1
+            fi
+            if [[ -e "$cur" ]]; then
+                [[ -d "$cur" ]] || {
+                    error "RootFS mount point is not a directory: ${cur#"$root"}"
+                    return 1
+                }
+            else
+                mkdir -- "$cur" || {
+                    error "Could not create RootFS mount point: ${cur#"$root"}"
+                    return 1
+                }
+            fi
+        done
+    done
+}
+
 _elf_needed_sonames() {
     local file="$1"
     if command -v readelf >/dev/null 2>&1; then
@@ -640,9 +708,18 @@ cmd_pack() {
         mkdir -p -- "$out_parent" || { _cleanup_pack_stage; return 1; }
         out_lpk="$(realpath -m -- "$out_lpk")" || { _cleanup_pack_stage; return 1; }
 
+        local staged_root="$build_stage"
+        [[ -d "$build_stage/root" ]] && staged_root="$build_stage/root"
+        local structural_rootfs=false
+        _pack_is_rootfs_structure "$staged_root" && structural_rootfs=true
+        local resolved_type
+        resolved_type="$(_pack_resolve_type "$pkg_type" "$structural_rootfs")" || {
+            _cleanup_pack_stage
+            return 1
+        }
         local is_system_rootfs=false
-        if [[ "$pkg_type" =~ ^(rootfs|os|distro)$ ]] ||
-           [[ -d "$build_stage/recalbox" || -d "$build_stage/root/recalbox" || -d "$build_stage/root/etc" || (-d "$build_stage/etc" && -d "$build_stage/usr") ]]; then
+        if [[ "$resolved_type" == "rootfs" ]]; then
+            _pack_prepare_rootfs_mountpoints "$staged_root" || { _cleanup_pack_stage; return 1; }
             is_system_rootfs=true
         fi
 
@@ -699,10 +776,10 @@ cmd_pack() {
 
     # Rootfs detection must run on the extracted tree, never on an empty stage.
     local is_rootfs_payload=false
-    if [[ -d "$build_stage/root/etc" && -d "$build_stage/root/usr" ]] || \
-       [[ -d "$build_stage/root/root/etc" && -d "$build_stage/root/root/usr" ]]; then
+    if _pack_is_rootfs_structure "$build_stage/root"; then
         is_rootfs_payload=true
-        info "RootFS payload detected (etc/ + usr/)."
+        info "RootFS payload detected (etc/ + usr/ or Recalbox)."
+        _pack_prepare_rootfs_mountpoints "$build_stage/root" || { _cleanup_pack_stage; return 1; }
     fi
 
     local detected_exec="" f

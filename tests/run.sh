@@ -1528,6 +1528,36 @@ PACK_FAIL_RC=0
 assert_eq "packaging failure is reported" "1" "$PACK_FAIL_RC"
 assert_false "packaging failure leaves no artifact" test -e "$PACK_FAIL_OUT"
 
+# Rootfs mount-point preparation and declared-type policy (#61)
+ROOT61="$TEST_TMP/root61"
+mkdir -p "$ROOT61/etc" "$ROOT61/usr/bin"
+ln -s usr/bin "$ROOT61/bin"
+assert_true "prepare rootfs mount points" _pack_prepare_rootfs_mountpoints "$ROOT61"
+for _mp in proc sys dev tmp run var var/tmp home media mnt; do
+    assert_true "mount point exists: /$_mp" test -d "$ROOT61/$_mp"
+done
+assert_true "usrmerge /bin symlink is preserved" test -L "$ROOT61/bin"
+mkdir -p "$ROOT61/proc"
+printf 'keep\n' > "$ROOT61/proc/marker"
+assert_true "pre-existing mount point is accepted" _pack_prepare_rootfs_mountpoints "$ROOT61"
+assert_true "pre-existing mount point content is preserved" test -f "$ROOT61/proc/marker"
+
+ROOT61_LINK="$TEST_TMP/root61-link"
+mkdir -p "$ROOT61_LINK/etc" "$ROOT61_LINK/usr/bin" "$TEST_TMP/outside61"
+ln -s "$TEST_TMP/outside61" "$ROOT61_LINK/proc"
+assert_false "symlinked mount point is refused" _pack_prepare_rootfs_mountpoints "$ROOT61_LINK"
+
+ROOT61_FILE="$TEST_TMP/root61-file"
+mkdir -p "$ROOT61_FILE/etc" "$ROOT61_FILE/usr/bin"
+printf 'not a dir\n' > "$ROOT61_FILE/dev"
+assert_false "file mount-point conflict is refused" _pack_prepare_rootfs_mountpoints "$ROOT61_FILE"
+
+assert_eq "declared rootfs type is kept" "rootfs" "$(_pack_resolve_type rootfs true)"
+assert_eq "declared app type is kept" "app" "$(_pack_resolve_type app false)"
+assert_eq "undeclared rootfs structure is inferred" "rootfs" "$(_pack_resolve_type '' true)"
+assert_false "declared app with rootfs structure is refused" _pack_resolve_type app true
+assert_false "declared rootfs without structure is refused" _pack_resolve_type rootfs false
+
 # Cryptography, trailer and publisher fingerprint
 if ! command -v openssl >/dev/null 2>&1; then
     fail "openssl is required for crypto tests"
@@ -2015,6 +2045,42 @@ EOF
         ROOTFS_LOG="$E2E_DIR/bwrap-packed-rootfs.args"
         assert_true "e2e run the packed rootfs" \
             _run_fake_sandbox "$ROOTFS_LOG" "$ROOTFS_PKG" --no-gui
+
+        # shellcheck disable=SC2016
+        assert_true "packed rootfs contains the mount points" \
+            bash -c 'listing="$(unsquashfs -ll "$1" 2>/dev/null)"; for p in proc sys dev tmp run var var/tmp home media mnt; do grep -Eq "squashfs-root/(root/)?$p$" <<< "$listing" || exit 1; done' \
+            _ "$ROOTFS_PKG"
+
+        _rootfs_bind_before_proc() {
+            local -a args=()
+            local i root_line="" proc_line=""
+            mapfile -t args < "$1"
+            for ((i = 1; i < ${#args[@]} - 1; i++)); do
+                if [[ "${args[i-1]}" == "--ro-bind" && "${args[i+1]}" == "/" ]]; then
+                    root_line="$i"
+                fi
+                [[ "${args[i]}" == "--proc" ]] && proc_line="$i"
+            done
+            [[ -n "$root_line" && -n "$proc_line" ]] && (( root_line < proc_line ))
+        }
+        assert_true "rootfs bind precedes /proc in bwrap arguments" \
+            _rootfs_bind_before_proc "$ROOTFS_LOG"
+
+        _payload_tamper_run() (
+            is_proot() { return 1; }
+            can_use_fuse() { return 1; }
+            # shellcheck disable=SC2317,SC2329
+            unsquashfs() {
+                local -a args=("$@")
+                local pkg="${args[${#args[@]}-1]}"
+                command unsquashfs "$@" || return $?
+                printf 'X' >> "$pkg"
+            }
+            # shellcheck disable=SC2030,SC2031
+            export PATH="$FAKE_BIN:$PATH" ULPM_FAKE_BWRAP_LOG="$E2E_DIR/bwrap-tamper.args"
+            lpk_run_isolated --no-gui "$E2E_P2" >/dev/null 2>&1
+        )
+        assert_false "payload change during run is detected" _payload_tamper_run
 
         _identity_lpk io.lpk.owner-a 1.0.0 "$E2E_DIR/name-owner-a.lpk" e2e-k1 shared-name
         _identity_lpk io.lpk.owner-b 1.0.0 "$E2E_DIR/name-owner-b.lpk" e2e-k2 shared-name

@@ -91,7 +91,15 @@ Pack flags can merge additional dependencies, runtime and `shared` into a pre-st
 
 ## Rootfs detection
 
-Rootfs detection runs **after** the payload has been extracted into the staging tree. A tree containing `etc/` + `usr/` (and a `bin/`) is packaged as `type: rootfs`, its entrypoint is recorded as an absolute path, and ELF bundling is skipped.
+Rootfs detection runs **after** the payload has been extracted into the staging tree. A tree containing `etc/` + `usr/` plus a binary directory (`bin/`, a `bin` symlink or `usr/bin/`) is a rootfs; a Recalbox tree is also recognized. The declared manifest `type`/`kind` wins:
+
+- declared `rootfs`/`distro`/`os` without rootfs structure: refused;
+- declared `app` whose payload looks like a rootfs: refused as a type conflict;
+- undeclared: inferred from the structure.
+
+For a rootfs, the entrypoint is recorded as an absolute path and ELF bundling is skipped. Before sealing, the packer creates `/proc`, `/sys`, `/dev`, `/tmp`, `/run`, `/var`, `/var/tmp`, `/home`, `/media`, `/mnt` inside the payload. Existing directories are preserved; a file or symlink at one of these paths is refused, and no component is followed through a symlink. usrmerge layouts (`/bin -> usr/bin`) are preserved. These mount points are internal to the payload; host binds are still governed by permissions and consent.
+
+At runtime the rootfs is bound at `/` **before** `/proc`, `/dev` and the tmpfs mounts are applied. The signed package copy is hashed before execution and re-checked after the run/unmount; a change is a reported failure. The optional FUSE/network-namespace offline test remains a manual opt-in test (unprivileged FUSE plus a real rootfs), not a CI default.
 
 ## Dynamic library bundling
 
